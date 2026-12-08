@@ -1,6 +1,6 @@
 name: Feature request
 description: Propose a skill, a change to a skill or a hook, or support for another agent.
-labels: ["enhancement"]
+labels: ["type/feature", "triage", "area/plugin"]
 body:
   - type: markdown
     attributes:

@@ -1,12 +1,13 @@
 # The checks CONTRIBUTING.md asks for before a pull request: the hook, skill and evaluation tests, and the offline
 # evaluation of the skills (trigger accuracy, overlap, every tool and route a skill names exists). No model, no network,
-# no dependencies to install.
+# no dependencies to install. A second job checks the plugin manifest with Claude Code, the one thing downloaded here.
 name: CI
 
 on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -33,3 +34,28 @@ jobs:
         run: node --test "test/*.test.mjs"
       - name: Offline evaluation of the skills
         run: node evals/run.mjs
+
+  validate:
+    # The checks the plugin directory runs on a submission (missing README, icon or privacy policy, unknown fields),
+    # warnings included. Claude Code is pinned so the result does not change under a pull request; raise it on purpose.
+    # An exact version: npm never changes the files of a published version, and the platform package it installs (an
+    # optional dependency, about 400 MB unpacked) carries the same version. There is no lockfile, so nothing here
+    # checks those files against a recorded hash.
+    name: Plugin manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: claude plugin validate --profile directory --strict
+        env:
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+        run: npx -y @anthropic-ai/claude-code@2.1.332 plugin validate --profile directory --strict .
+      # A tag is the version users pin (`mirabase/skills#<tag>`), and the bug form asks for the version in plugin.json:
+      # the two must agree.
+      - name: The tag names the version in plugin.json
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(node -p 'require("./.claude-plugin/plugin.json").version')
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME, but .claude-plugin/plugin.json has version $version"; exit 1; }

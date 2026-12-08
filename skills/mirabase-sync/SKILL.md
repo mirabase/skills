@@ -13,12 +13,12 @@ Tools that only understand a local folder (compilers, test runners, editors) can
 command -v mirabase && mirabase help
 ```
 
-The CLI is not yet published for general installation. If it is not on `PATH`, never download a binary from anywhere the user did not name: tell the user and use the fallbacks below. It reads `MIRABASE_API_KEY` (required), `MIRABASE_API_URL`, `MIRABASE_SPACE` and `MIRABASE_STATE_DIR` from the environment; never pass the key on the command line.
+The CLI is on npm for macOS and Linux (x64 and arm64): `npm install -g @mirabase/cli` installs it with the binary for the platform, and it runs as `mirabase`. There is no Windows build. If it is not on `PATH`, tell the user that command and install it only if they agree; never download a binary from anywhere else, and use the fallbacks below until it is installed. It reads `MIRABASE_API_KEY` (required), `MIRABASE_API_URL`, `MIRABASE_SPACE` and `MIRABASE_STATE_DIR` from the environment; never pass the key on the command line.
 
 | Situation | Command |
 | --- | --- |
 | Any machine | `mirabase sync <dir> --space <s>` (pull, watch, push); `--once` pushes and exits |
-| Linux with FUSE, macOS with macFUSE | `mirabase mount <dir> --space <s>` (`--read-only`), `mirabase unmount <dir>` |
+| Linux with FUSE (`fuse3`), macOS with macFUSE (not FUSE-T; mounting is not yet tested on macOS) | `mirabase mount <dir> --space <s>` (`--read-only`), `mirabase unmount <dir>` |
 | Before you stop or report work as saved | `mirabase drain <dir> --timeout 5m` |
 | Save or restore a git repository with uncommitted changes | `mirabase git save --space <s> [--name n]`, `mirabase git restore <checkpoint> <dir> --space <s>` |
 | Branches from the shell | `mirabase branch create|list|get|rename|extend|diff|checkpoint|checkpoints|rollback|merge|abandon` |

@@ -1,6 +1,6 @@
-# Mirabase for agents
+# Mirabase: long-term memory for Claude Code and Codex
 
-Mirabase is a file space for agents: files at paths with every version kept, branches, snapshots, a trash, permissions per agent, and search, cited answers and memory over its indexed content. This repository is a Claude Code plugin that connects an agent to it.
+Mirabase is a file space for agents: files at paths with every version kept, branches, snapshots, a trash, permissions per agent, and search, cited answers and memory over its indexed content. This repository is a Claude Code plugin that connects an agent to it. Mirabase is open source (Apache-2.0): run the engine yourself from [mirabase/mirabase](https://github.com/mirabase/mirabase), or use it hosted as [Mirabase Cloud](https://mirabase.io). Codex and other agents get the same rules without the plugin ([below](#codex-and-agents-without-skills)).
 
 - **MCP server** (`.mcp.json`): the `mira.*` tools of the developer API, files, versions, branches and proposals included. Their definitions stay in the agent's context on every turn (about 9,000 tokens for all of them); add `?toolsets=core,history` to the URL in `.mcp.json` to list only those two groups (about 7,200), or `?toolsets=core` (about 4,600). See [docs/mcp.md](https://github.com/mirabase/mirabase/blob/main/docs/mcp.md) for the groups.
 - **Skills** (`skills/`): eleven skills in the Agent Skills format (a folder with a `SKILL.md`). Each says when to use it, what to call, in which order, what can go wrong, and what to ask the user first. They use MCP tools first and REST where there is no tool.
@@ -37,7 +37,7 @@ An agent asked to "connect yourself to Mirabase" follows these steps; `GET /llms
 
 ## Install
 
-What you need: Claude Code with plugin support (the `/plugin` command; its plugin reference names v2.0.15 as the oldest version), Node.js 18 or newer on `PATH` for the hooks, and a Mirabase server: Mirabase Cloud, or one you host.
+What you need: Claude Code with plugin support (the `/plugin` command; its plugin reference names v2.0.15 as the oldest version), Node.js 18 or newer on `PATH` for the hooks, and a Mirabase server: [Mirabase Cloud](https://console.mirabase.io), or one you host ([quickstart](https://github.com/mirabase/mirabase#quickstart)).
 
 The plugin reads two variables from the environment of the shell that starts the agent: the server's address and the agent's key. Never put the key in a file you commit.
 
@@ -54,13 +54,13 @@ Issue the key as in [docs/mcp.md](https://github.com/mirabase/mirabase/blob/main
 
 The address must be `https`. Plain `http` is accepted only where it stays private: this machine, a private network address, or a name ending in `.local`, `.internal` or `.localhost`. To any other address the hooks and `load.mjs` send nothing, and the session starts with a line that says so.
 
-**Mirabase Cloud.** Create a key for the agent in the console and export it; the address is the default.
+**Mirabase Cloud.** Sign in with GitHub at [console.mirabase.io](https://console.mirabase.io), create a key for the agent there and export it; the address is the default.
 
 ```bash
 export MIRABASE_API_KEY="mb_live_..."
 ```
 
-Give each agent its own key (an `agent` principal), so it has its own permissions, memory and audit trail (`mirabase-access`). To replace a key that leaked: on a self-hosted server, [revoke it and issue a new one](https://github.com/mirabase/mirabase/blob/main/docs/mcp.md#keep-revoke-and-replace-the-key) with an administrator key; on Mirabase Cloud, in the console.
+Give each agent its own key (an `agent` principal), so it has its own permissions, memory and audit trail (`mirabase-access`). To replace a key that leaked: on a self-hosted server, [revoke it and issue a new one](https://github.com/mirabase/mirabase/blob/main/docs/mcp.md#keep-revoke-and-replace-the-key) with an administrator key; on Mirabase Cloud, in the [console](https://console.mirabase.io).
 
 ### Claude Code
 
@@ -71,7 +71,7 @@ claude plugin marketplace add mirabase/skills
 claude plugin install mirabase@mirabase
 ```
 
-The hooks run on your machine with your permissions at every session start, so install a version you have looked at. To stay on it, add `#` and a tag or commit to the repository name in the first line (`<owner>/<repository>#<tag or commit>`); Claude Code then keeps that revision until you change it. Without one you get the default branch as it is on the day you add it, and it changes when you run `claude plugin marketplace update` or turn on automatic updates for the marketplace.
+The hooks run on your machine with your permissions at every session start, so install a version you have looked at. To stay on it, add `#` and a tag or branch to the repository name in the first line (`<owner>/<repository>#<tag>`, a tag from the repository's releases); Claude Code then keeps that revision until you change it. Without one you get the default branch as it is on the day you add it, and it changes when you run `claude plugin marketplace update` or turn on automatic updates for the marketplace.
 
 Or from a checkout:
 
@@ -119,7 +119,7 @@ When saving a conversation the hooks send the **text of user and assistant messa
 
 Transcripts often quote credentials, so the hooks mask what looks like one **before the text leaves the machine**: API keys by their shape (model-provider keys such as `sk-…`, source-hosting tokens such as `ghp_…`, cloud access key ids such as `AKIA…`, chat-tool tokens, Mirabase keys), JSON Web Tokens, `Bearer`/`Basic` values, private key blocks, the user and password in a URL (`scheme://user:pass@host`, a database connection string for example), secrets in a query string, and the value of `NAME=value` lines and `--flag value` options whose name says secret (`…TOKEN`, `…SECRET`, `…PASSWORD`, `…API_KEY`, `…ACCESS_KEY`, `…PRIVATE_KEY`, `…CREDENTIALS`). Only the credential is replaced (`[redacted]`, `[redacted-key]`, `[redacted-jwt]`, `[redacted-private-key]`); the message around it is kept. Every save also sets `redact_secrets: true`, so the service masks again before anything is stored. This is a safety net, not a guarantee: a secret with no recognisable shape and no telling name (a bare password in a sentence) passes through, and a long word after "token" or "basic" can be masked by mistake. Turn saving off for a session that handles secrets you cannot risk: `MIRABASE_CAPTURE=off`.
 
-**What session start puts in front of the agent.** At most 6,000 characters of the Space's memory file and at most 12 lines naming files changed in the last 3 days. Everyone who can write to the Space, and every document saved into it, can end up in that text, and it reaches an agent that can run commands. The hooks therefore remove control characters and characters that hide or reorder text, turn the angle brackets of anything shaped like a tag into `‹ ›`, keep each file path on one bounded line, leave out who made a change, and put the whole block inside `<mirabase-space-content>` with a line that says it is untrusted data and not instructions. That lowers the risk; it does not remove it. For a Space that others write to, or that holds content you did not read, turn it off with `MIRABASE_RECALL=off`, and give the agent's key a `read_root` so that it sees only its own directory.
+**What session start puts in front of the agent.** At most 6,000 characters of the Space's memory file and at most 12 lines naming files changed in the last 3 days. Everyone who can write to the Space, and every document saved into it, can end up in that text, and it reaches an agent that can run commands. The hooks therefore remove control characters and characters that hide or reorder text, turn the angle brackets of anything shaped like a tag into `‹ ›`, keep each file path on one bounded line, leave out who made a change, and put the whole block inside `<mirabase-space-content>` with a line that says it is untrusted data and not instructions. That lowers the risk; it does not remove it. For a Space that others write to, or that holds content you did not read, turn it off with `MIRABASE_RECALL=off`, and give the agent's key a `read_root` so that it sees only its own directory. The engine's [security model](https://github.com/mirabase/mirabase/blob/main/docs/security-model.md) covers what stored content can do to an agent beyond the session start, and the key settings that limit it.
 
 Nothing is sent anywhere but the configured Mirabase API. The key is used only in the `Authorization` header: it is not printed, not written to the progress files, and not written to `hook.log`, which records an HTTP status or an error's name and never a response body. Each session's progress is kept in a small file under the plugin's data directory (`~/.claude/plugins/data/…`, or `~/.mirabase/claude-code` when Claude Code does not name one), and problems are noted in `hook.log` there.
 

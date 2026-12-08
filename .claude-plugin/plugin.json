@@ -1,12 +1,14 @@
 {
   "name": "mirabase",
-  "version": "0.2.0",
+  "version": "0.11.0",
   "description": "A file space for agents in Mirabase: files with versions, branches, snapshots and a trash, plus cited search, answers and memory. Eleven skills (nine by task, two complete scenarios: project memory for coding agents and a cited-answer knowledge base), the MCP server, and hooks that recall at session start and save the conversation.",
   "author": {
     "name": "Mirabase",
     "url": "https://mirabase.io"
   },
-  "homepage": "https://mirabase.io/developers/agents",
+  "homepage": "https://mirabase.io/developers/skills",
+  "repository": "https://github.com/mirabase/skills",
+  "privacyPolicyUrl": "https://mirabase.io/privacy",
   "license": "Apache-2.0",
   "keywords": [
     "files",
@@ -17,6 +19,11 @@
     "search",
     "context",
     "mcp",
-    "skills"
+    "skills",
+    "claude-code",
+    "codex",
+    "agent-memory",
+    "long-term-memory",
+    "coding-agent"
   ]
 }

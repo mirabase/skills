@@ -1,0 +1,21 @@
+# Dependency update proposals. The plugin has no dependencies to install; what is pinned here are the actions of
+# .github/workflows/, each to a full commit SHA with its tag in a comment.
+#
+# This repository follows the main repository's rules (CONTRIBUTING.md): during the transition, pull requests are not
+# merged on GitHub, so version updates are switched off with a pull request limit of 0, and the action pins are
+# reviewed by hand with those of mirabase/mirabase before each release (its docs/releasing.md, "Every release",
+# step 0). Security updates are not configured in this file but in the repository's settings (Settings -> Security ->
+# Advanced Security): when that setting is on, they open pull requests whatever the limit below says; when it is off,
+# a vulnerable action raises an alert (Security -> Dependabot) and nothing more.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
