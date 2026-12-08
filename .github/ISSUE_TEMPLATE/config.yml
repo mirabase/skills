@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/mirabase/mirabase/discussions
+    about: Ask and discuss in the Mirabase repository's GitHub Discussions.
+  - name: The Mirabase server, API and MCP tools
+    url: https://github.com/mirabase/mirabase/issues
+    about: Problems with the engine itself, its routes and its MCP tools, belong in the Mirabase repository.
+  - name: Security vulnerabilities
+    url: https://github.com/mirabase/skills/security/policy
+    about: Report privately; see SECURITY.md.

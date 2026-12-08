@@ -1,0 +1,41 @@
+name: Feature request
+description: Propose a skill, a change to a skill or a hook, or support for another agent.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        A new MCP tool, a changed tool or a new API route starts in the engine: propose it in
+        [mirabase/mirabase](https://github.com/mirabase/mirabase/discussions/categories/ideas). For an idea that is
+        still open, start a discussion there first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to get an agent to do, and what stops it today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Which skill or hook should change and how. Include a few requests, in the words your users write, that should (or should not) load the skill.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Skills
+        - Hooks
+        - MCP server configuration
+        - Another agent (Codex and others)
+        - Evaluation
+        - Other
+    validations:
+      required: true

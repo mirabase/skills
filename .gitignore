@@ -1,0 +1,7 @@
+# The plugin installs no dependencies, and its tests and evaluations write to the system's temporary directory (the
+# live evaluation too, unless --out names a folder). What is left: system files, and local configuration that may hold
+# a key.
+node_modules/
+.DS_Store
+.env
+.env.*

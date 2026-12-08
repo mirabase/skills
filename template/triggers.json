@@ -1,0 +1,13 @@
+{
+  "about": "Requests that should load changelog, and close requests that should load another skill or none. Write them before you tune the description; when one misses, change the description, not the prompt.",
+  "prompts": [
+    { "id": "cl-en-1", "lang": "en", "prompt": "Draft the changelog for version 2.3.", "expect": "changelog" },
+    { "id": "cl-en-2", "lang": "en", "prompt": "Summarize what changed since the last version for the changelog.", "expect": "changelog" },
+    { "id": "cl-en-3", "lang": "en", "prompt": "Write up this month's changes as a changelog entry.", "expect": "changelog" },
+    { "id": "cl-zh-1", "lang": "zh", "prompt": "帮我起草 2.3 版本的更新日志。", "expect": "changelog" },
+    { "id": "cl-zh-2", "lang": "zh", "prompt": "上一版以来改了哪些东西？整理成更新日志。", "expect": "changelog" },
+    { "id": "cl-zh-3", "lang": "zh", "prompt": "按这个月的改动写一条更新日志。", "expect": "changelog" },
+    { "id": "cl-near-en-1", "lang": "en", "prompt": "Search our docs for the release process.", "expect": "mirabase-recall" },
+    { "id": "cl-near-zh-1", "lang": "zh", "prompt": "把更新日志回退到上一个版本。", "expect": "mirabase-recover" }
+  ]
+}

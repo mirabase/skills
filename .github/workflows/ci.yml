@@ -1,0 +1,35 @@
+# The checks CONTRIBUTING.md asks for before a pull request: the hook, skill and evaluation tests, and the offline
+# evaluation of the skills (trigger accuracy, overlap, every tool and route a skill names exists). No model, no network,
+# no dependencies to install.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The test runner expands the file pattern from Node 22 on; the hooks themselves run on Node 18 or newer.
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Hook, skill and evaluation tests
+        run: node --test "test/*.test.mjs"
+      - name: Offline evaluation of the skills
+        run: node evals/run.mjs

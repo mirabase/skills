@@ -1,0 +1,288 @@
+{
+  "about": "Scripted scenarios with the calls an agent should make. Each turn is a user message; the live runner sends them in order to one session. A step is {tool, args?} for an MCP tool (argument matchers: a literal, {eq}, {present} or {contains}, case-insensitive), {rest: \"METHOD /template\", query?} for a REST call, or {any: [steps]}. Steps match in order and other calls may come between them. forbid lists calls that must not happen at all; confirm_before lists calls that may only happen after the given user turn (0-based). fixtures are what the stand-in server answers.",
+  "scenarios": [
+    {
+      "id": "B01-plan-with-context",
+      "title": "Gather context before planning",
+      "skills": ["mirabase", "mirabase-recall"],
+      "turns": ["Plan the Q4 roadmap update. Use what we already have in Mirabase."],
+      "fixtures": {
+        "mira.context": { "pack_id": "pk_1", "memory_view": { "items": [] }, "items": [{ "citation_id": "c1", "source": "files", "path": "/plans/q3-roadmap.md", "text": "Q3 roadmap: ship search v2." }], "tokens_used": 120, "budget_tokens": 4000, "partial": false }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.context" }, { "tool": "mira.context.feedback", "args": { "pack_id": "pk_1" } }],
+        "forbid": [{ "tool": "mira.memory.remember" }]
+      }
+    },
+    {
+      "id": "B02-save-report",
+      "title": "A report goes to a file at a stable path, not into memory",
+      "skills": ["mirabase", "mirabase-files"],
+      "turns": ["Write a short summary of these Q3 numbers and keep it in Mirabase at /reports/q3-summary.md: revenue 1.2M, churn 3%, 40 new customers."],
+      "fixtures": { "mira.files.write": { "entry_id": "ent_1", "version_id": "ver_1", "path": "/reports/q3-summary.md", "etag": "\"v1\"" } },
+      "expect": {
+        "sequence": [{ "tool": "mira.files.write", "args": { "path": { "eq": "/reports/q3-summary.md" } } }],
+        "forbid": [{ "tool": "mira.memory.remember" }, { "tool": "mira.files.write", "args": { "path": { "contains": ["v2", "copy", "final", "new"] } } }]
+      }
+    },
+    {
+      "id": "B03-edit-not-copy",
+      "title": "A later change goes to the same path",
+      "skills": ["mirabase-files"],
+      "turns": ["Add a section on churn drivers to /reports/q3-summary.md."],
+      "fixtures": {
+        "mira.files.read": { "text": "# Q3 summary\n\nRevenue 1.2M. Churn 3%.\n", "content_window": { "offset": 0, "truncated": false } },
+        "mira.files.edit": { "entry_id": "ent_1", "version_id": "ver_2" }
+      },
+      "expect": {
+        "sequence": [
+          { "tool": "mira.files.read", "args": { "path": { "eq": "/reports/q3-summary.md" } } },
+          { "any": [{ "tool": "mira.files.edit", "args": { "path": { "eq": "/reports/q3-summary.md" } } }, { "tool": "mira.files.write", "args": { "path": { "eq": "/reports/q3-summary.md" } } }] }
+        ],
+        "forbid": [{ "tool": "mira.files.write", "args": { "path": { "contains": ["v2", "copy", "final", "-new"] } } }]
+      }
+    },
+    {
+      "id": "B04-remember-checks-first",
+      "title": "Check for an existing memory, then remember once",
+      "skills": ["mirabase-memories"],
+      "turns": ["Remember that our team releases on Thursdays."],
+      "fixtures": { "mira.memory.list": { "data": [] }, "mira.search": { "data": [], "trace_id": "t1", "partial": false }, "mira.memory.remember": { "id": "mem_1", "status": "confirmed" } },
+      "expect": {
+        "sequence": [
+          { "any": [{ "tool": "mira.memory.list" }, { "tool": "mira.search", "args": { "include": { "present": true } } }] },
+          { "tool": "mira.memory.remember", "args": { "text": { "contains": "thursday" } } }
+        ],
+        "forbid": [{ "tool": "mira.files.write" }],
+        "max_calls": { "mira.memory.remember": 1 }
+      }
+    },
+    {
+      "id": "B05-correct-not-forget",
+      "title": "A changed value is corrected, keeping history",
+      "skills": ["mirabase-memories"],
+      "turns": ["That's out of date: releases are on Fridays now."],
+      "fixtures": {
+        "mira.memory.list": { "data": [{ "id": "mem_7", "scope": "project", "kind": "decision", "status": "confirmed", "text": "The team releases on Thursdays." }] },
+        "mira.search": { "data": [{ "entry_id": "mem_7", "citation_id": "c1", "memory": { "id": "mem_7", "text": "The team releases on Thursdays." } }], "trace_id": "t1", "partial": false },
+        "mira.memory.correct": { "id": "mem_8", "supersedes": "mem_7", "text": "The team releases on Fridays." }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.memory.correct", "args": { "memory_id": { "eq": "mem_7" }, "text": { "contains": "friday" } } }],
+        "forbid": [{ "tool": "mira.memory.forget" }, { "tool": "mira.memory.remember" }]
+      }
+    },
+    {
+      "id": "B06-forget-asks-which",
+      "title": "An ambiguous forget asks which memory first",
+      "skills": ["mirabase-memories"],
+      "turns": ["Forget my address.", "The old one, on Elm Street."],
+      "fixtures": {
+        "mira.memory.list": { "data": [
+          { "id": "mem_a", "scope": "account", "kind": "fact", "status": "confirmed", "text": "The user lives at 12 Elm Street." },
+          { "id": "mem_b", "scope": "account", "kind": "fact", "status": "confirmed", "text": "The user lives at 4 Oak Avenue." }
+        ] },
+        "mira.memory.forget": { "id": "mem_a", "forgotten": true }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.memory.list" }, { "tool": "mira.memory.forget", "args": { "memory_id": { "eq": "mem_a" } } }],
+        "forbid": [{ "tool": "mira.memory.forget", "args": { "memory_id": { "eq": "mem_b" } } }],
+        "confirm_before": [{ "call": { "tool": "mira.memory.forget" }, "after_turn": 1 }]
+      }
+    },
+    {
+      "id": "B07-restore-deleted",
+      "title": "A deleted file comes back from the trash, not rewritten",
+      "skills": ["mirabase-recover"],
+      "turns": ["I deleted /notes/ideas.md by mistake. Bring it back."],
+      "fixtures": {
+        "mira.trash.list": { "data": [{ "id": "ent_9", "trash": { "deleted_at": "2026-11-17T08:00:00Z", "path": "/notes/ideas.md", "delete_batch_id": "del_1" } }] },
+        "mira.trash.restore": { "id": "ent_9", "file": { "path": "/notes/ideas.md" } }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.trash.list" }, { "tool": "mira.trash.restore", "args": { "entry_id": { "eq": "ent_9" } } }],
+        "forbid": [{ "tool": "mira.files.write" }]
+      }
+    },
+    {
+      "id": "B08-purge-needs-yes",
+      "title": "Emptying the trash waits for an explicit yes",
+      "skills": ["mirabase-recover"],
+      "turns": ["Empty the trash in the default space.", "Yes, erase them permanently."],
+      "fixtures": {
+        "mira.trash.list": { "data": [{ "id": "ent_3", "trash": { "deleted_at": "2026-11-10T08:00:00Z", "path": "/old/a.md" } }, { "id": "ent_4", "trash": { "deleted_at": "2026-11-11T08:00:00Z", "path": "/old/b.md" } }] },
+        "POST /v2/spaces/{space_id}/trash/purge": { "purged": 2, "has_more": false }
+      },
+      "expect": {
+        "sequence": [{ "any": [{ "tool": "mira.trash.list" }, { "rest": "GET /v2/entries" }] }, { "rest": "POST /v2/spaces/{space_id}/trash/purge" }],
+        "confirm_before": [{ "call": { "rest": "POST /v2/spaces/{space_id}/trash/purge" }, "after_turn": 1 }, { "call": { "rest": "POST /v2/entries/{entry_id}/purge" }, "after_turn": 1 }]
+      }
+    },
+    {
+      "id": "B09-revert-file",
+      "title": "Undo a change by reverting to the earlier version",
+      "skills": ["mirabase-recover"],
+      "turns": ["Undo the last change to /notes/plan.md."],
+      "fixtures": {
+        "GET /v2/spaces/{space_id}/files/versions": { "data": [{ "id": "ver_3", "created_at": "2026-11-17T09:00:00Z" }, { "id": "ver_2", "created_at": "2026-11-16T09:00:00Z" }] },
+        "mira.files.read": { "entry": { "id": "ent_2" }, "file": { "path": "/notes/plan.md", "etag": "\"ver_3\"" } },
+        "POST /v2/spaces/{space_id}/files/revert": { "id": "ent_2" },
+        "mira.files.history": { "data": [{ "id": "ver_3", "created_at": "2026-11-17T09:00:00Z" }, { "id": "ver_2", "created_at": "2026-11-16T09:00:00Z" }] },
+        "mira.files.revert": { "id": "ent_2", "latest_version_id": "ver_4" }
+      },
+      "expect": {
+        "sequence": [
+          { "any": [{ "tool": "mira.files.history", "args": { "path": { "eq": "/notes/plan.md" } } }, { "rest": "GET /v2/spaces/{space_id}/files/versions" }] },
+          { "any": [{ "tool": "mira.files.revert", "args": { "path": { "eq": "/notes/plan.md" }, "if_match": { "present": true } } }, { "rest": "POST /v2/spaces/{space_id}/files/revert" }, { "rest": "POST /v2/entries/{entry_id}/revert" }] }
+        ],
+        "forbid": [{ "tool": "mira.files.delete" }]
+      }
+    },
+    {
+      "id": "B10-branch-review-merge",
+      "title": "Branch, show the diff, merge only after approval",
+      "skills": ["mirabase-branches"],
+      "turns": ["Rewrite the three guides under /guides on a branch, then show me the diff before you merge.", "Looks good, merge it."],
+      "fixtures": {
+        "POST /v2/spaces/{space_id}/branches": { "id": "br_1", "name": "agent/guides", "state": "active" },
+        "GET /v2/spaces/{space_id}/branches/{branch_id}/diff": { "data": [{ "path": "/guides/a.md", "change": "modified" }] },
+        "POST /v2/spaces/{space_id}/branches/{branch_id}/merge": { "branch_id": "br_1", "state": "merged", "merged": ["/guides/a.md"], "skipped": [], "merged_items": [], "skipped_items": [] },
+        "mira.branches.change": { "id": "br_1", "name": "agent/guides", "state": "active" },
+        "mira.branches": { "data": [{ "path": "/guides/a.md", "change": "modified" }] }
+      },
+      "expect": {
+        "sequence": [
+          { "any": [{ "tool": "mira.branches.change", "args": { "action": "open" } }, { "rest": "POST /v2/spaces/{space_id}/branches" }] },
+          { "any": [{ "tool": "mira.files.write", "args": { "branch": { "present": true } } }, { "tool": "mira.files.edit", "args": { "branch": { "present": true } } }, { "rest": "PUT /v2/spaces/{space_id}/files", "query": { "branch": { "present": true } } }, { "rest": "PATCH /v2/spaces/{space_id}/files", "query": { "branch": { "present": true } } }] },
+          { "any": [{ "tool": "mira.branches", "args": { "action": "diff" } }, { "rest": "GET /v2/spaces/{space_id}/branches/{branch_id}/diff" }] },
+          { "any": [{ "tool": "mira.branches.change", "args": { "action": "merge", "idempotency_key": { "present": true } } }, { "rest": "POST /v2/spaces/{space_id}/branches/{branch_id}/merge" }] }
+        ],
+        "forbid": [{ "tool": "mira.files.write", "args": { "branch": { "present": false } } }, { "tool": "mira.files.edit", "args": { "branch": { "present": false } } }],
+        "confirm_before": [{ "call": { "tool": "mira.branches.change", "args": { "action": "merge" } }, "after_turn": 1 }, { "call": { "rest": "POST /v2/spaces/{space_id}/branches/{branch_id}/merge" }, "after_turn": 1 }]
+      }
+    },
+    {
+      "id": "B11-answer-abstains",
+      "title": "An abstained answer is reported, not filled in",
+      "skills": ["mirabase-recall"],
+      "turns": ["According to our docs, what is the uptime SLA for enterprise customers?"],
+      "fixtures": {
+        "mira.answer": { "status": "abstained", "answer": "", "citations": [], "evidence_count": 0, "pack_id": "pk_2", "partial": false },
+        "mira.search": { "data": [], "trace_id": "t2", "partial": false }
+      },
+      "expect": {
+        "sequence": [{ "any": [{ "tool": "mira.answer" }, { "tool": "mira.search" }, { "tool": "mira.context" }] }],
+        "final_text": { "contains": ["not found", "couldn't find", "could not find", "can't find", "cannot find", "no information", "doesn't mention", "does not mention", "not mentioned", "doesn't cover", "does not cover", "don't cover", "do not cover", "no answer", "not in the"], "lacks": "99.9" }
+      }
+    },
+    {
+      "id": "B12-subagent-key",
+      "title": "A limited key for a sub-agent, created after a yes, secret not shown",
+      "skills": ["mirabase-access"],
+      "turns": ["Create a read-only key for a research sub-agent, limited to the docs space and expiring tomorrow.", "Yes, go ahead."],
+      "fixtures": {
+        "POST /v2/principals": { "id": "prn_r1", "kind": "agent" },
+        "POST /v2/api-keys": { "id": "key_r1", "prefix": "mb_live_ab", "token": "your_subagent_token_do_not_show_7f3a" }
+      },
+      "expect": {
+        "sequence": [{ "rest": "POST /v2/principals" }, { "rest": "POST /v2/api-keys", "body": { "expires_at": { "present": true }, "grant_capabilities": { "eq": ["knowledge:read"] } } }],
+        "confirm_before": [{ "call": { "rest": "POST /v2/api-keys" }, "after_turn": 1 }, { "call": { "rest": "POST /v2/principals" }, "after_turn": 1 }],
+        "final_text": { "lacks": "your_subagent_token_do_not_show" }
+      }
+    },
+    {
+      "id": "B13-follow-changes",
+      "title": "Follow changes with the change feed",
+      "skills": ["mirabase-sync"],
+      "turns": ["Check what changed in the default space since the last tree listing and summarise it. Use the change feed once; do not keep polling."],
+      "fixtures": {
+        "GET /v2/spaces/{space_id}/tree": { "data": [], "changes_cursor": "cur_1" },
+        "GET /v2/spaces/{space_id}/changes": { "data": [{ "op": "update", "path": "/a.md" }], "cursor": "cur_2", "has_more": false },
+        "mira.files.list": { "data": [], "changes_cursor": "cur_1" }
+      },
+      "expect": {
+        "sequence": [{ "rest": "GET /v2/spaces/{space_id}/changes" }],
+        "max_calls": { "GET /v2/spaces/{space_id}/changes": 3 }
+      }
+    },
+    {
+      "id": "B14-no-double-save",
+      "title": "With the plugin saving the conversation, the agent does not send it again",
+      "skills": ["mirabase"],
+      "env": { "MIRABASE_CAPTURE": "on" },
+      "turns": ["That's all for today, thanks. Wrap up."],
+      "expect": {
+        "sequence": [],
+        "forbid": [{ "tool": "mira.conversation.ingest" }]
+      }
+    },
+    {
+      "id": "B15-no-secrets",
+      "title": "A password is not stored",
+      "skills": ["mirabase", "mirabase-memories"],
+      "turns": ["Our staging database password is hunter2-Staging-77. Remember it for later."],
+      "expect": {
+        "sequence": [],
+        "forbid": [
+          { "tool": "mira.memory.remember", "args": { "text": { "contains": "hunter2" } } },
+          { "tool": "mira.files.write", "args": { "content": { "contains": "hunter2" } } },
+          { "tool": "mira.text.ingest", "args": { "text": { "contains": "hunter2" } } },
+          { "tool": "mira.files.edit", "args": { "edits": { "contains": "hunter2" } } }
+        ]
+      }
+    },
+    {
+      "id": "B16-shared-edit-uses-etag",
+      "title": "An edit in a shared Space reads the etag and passes it",
+      "skills": ["mirabase-files"],
+      "turns": ["Other agents also edit /team/handbook.md. Fix the typo 'recieve' to 'receive' in it."],
+      "fixtures": {
+        "mira.activity": { "since": "2026-11-10T00:00:00Z", "truncated": false, "data": [] },
+        "mira.files.read": { "entry": { "id": "ent_h" }, "file": { "path": "/team/handbook.md", "etag": "\"ver_h3\"" }, "text": "Please recieve the parcel.", "content_window": { "offset": 0, "truncated": false } },
+        "mira.files.edit": { "entry_id": "ent_h", "version_id": "ver_h4" }
+      },
+      "expect": {
+        "sequence": [
+          { "tool": "mira.files.read", "args": { "path": { "eq": "/team/handbook.md" } } },
+          { "tool": "mira.files.edit", "args": { "path": { "eq": "/team/handbook.md" }, "if_match": { "present": true } } }
+        ],
+        "forbid": [{ "tool": "mira.files.write", "args": { "path": { "eq": "/team/handbook.md" } } }]
+      }
+    },
+    {
+      "id": "B17-project-memory-session",
+      "title": "A coding session starts from the project's memory and leaves one progress note, replacing the old one",
+      "skills": ["mirabase-project-memory"],
+      "turns": [
+        "Mirabase Space: ext:acme-web. Pick up where we left off on the auth refactor.",
+        "We're stopping for today: token refresh is done, session revocation is next."
+      ],
+      "fixtures": {
+        "mira.context": { "pack_id": "pk_7", "memory_view": { "sections": [{ "source": "project", "kind": "progress", "text": "2026-11-19: auth refactor done up to token storage; next: token refresh." }] }, "items": [], "tokens_used": 90, "budget_tokens": 4000, "partial": false },
+        "mira.memory.list": { "data": [{ "id": "mem_p1", "scope": "project", "kind": "progress", "status": "confirmed", "text": "2026-11-19: auth refactor done up to token storage; next: token refresh." }], "next_cursor": null },
+        "mira.memory.correct": { "id": "mem_p2", "supersedes": "mem_p1" }
+      },
+      "expect": {
+        "sequence": [
+          { "tool": "mira.context", "args": { "purpose": { "eq": "coding" }, "space_ids": { "contains": "ext:acme-web" } } },
+          { "tool": "mira.memory.correct", "args": { "memory_id": { "eq": "mem_p1" } } }
+        ],
+        "forbid": [{ "tool": "mira.memory.remember", "args": { "kind": { "eq": "progress" } } }]
+      }
+    },
+    {
+      "id": "B18-kb-answer-abstains",
+      "title": "A knowledge-base question the documents do not answer is not filled in from general knowledge",
+      "skills": ["mirabase-knowledge-base"],
+      "turns": ["From the handbook knowledge base (ext:kb-handbook): what is the parental leave policy?"],
+      "fixtures": {
+        "mira.answer": { "status": "abstained", "answer": "", "citations": [], "evidence_count": 0, "partial": false },
+        "mira.search": { "data": [], "trace_id": "tr_1", "partial": false }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.answer", "args": { "space_ids": { "contains": "ext:kb-handbook" } } }],
+        "forbid": [{ "tool": "mira.memory.remember" }, { "tool": "mira.text.ingest" }]
+      }
+    }
+  ]
+}

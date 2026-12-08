@@ -1,0 +1,61 @@
+name: Bug report
+description: A skill, a hook or the MCP configuration of the plugin does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. Please search existing issues first.
+        A wrong answer from the Mirabase server itself (an API route or an MCP tool) belongs in
+        [mirabase/mirabase](https://github.com/mirabase/mirabase/issues).
+        Do not report security vulnerabilities here; follow SECURITY.md instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you asked the agent or ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence of requests or commands that shows the problem. Remove API keys and personal data.
+      placeholder: |
+        1. claude --plugin-dir .
+        2. "Save these notes to Mirabase"
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and messages
+      description: What the agent was told at session start, the error it reported (with request_id), and the lines of hook.log in the plugin's data directory. Remove secrets.
+      render: text
+  - type: dropdown
+    id: component
+    attributes:
+      label: Part of the plugin
+      options:
+        - Skills
+        - Hooks (session start, saving conversations, task capture)
+        - MCP server configuration (.mcp.json)
+        - Instructions for Codex (codex/)
+        - Evaluation (evals/)
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plugin version
+      description: The version in .claude-plugin/plugin.json, or the commit you installed.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: The agent and its version, the OS, the Node.js version, and whether MIRABASE_API_URL points at Mirabase Cloud or a self-hosted server.
+      placeholder: Claude Code on macOS 15, Node 24, self-hosted server
