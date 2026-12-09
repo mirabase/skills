@@ -62,7 +62,7 @@ Do not store secrets (`redact_secrets: true` on ingest is a safety net; files an
 3. `mira.conversation.ingest` with the user and assistant messages not sent before (1 to 1000 per call), one `session_id` for the whole conversation (the host's session id if it shows you one, otherwise one you choose and reuse), and `redact_secrets: true`. Skip it when the host or a plugin already saves the conversation or says not to send it; the Mirabase plugin for Claude Code says which at session start.
 4. Pass the same `session_id` to `mira.files.write` and `mira.files.edit`, so each version traces back to its conversation.
 
-Each ingest call stores one new Entry: resend a batch only as the identical call with the same `idempotency_key`. `memory_status` is `candidate` unless the key holds `memory:confirm` (and, for an agent, writes directly): candidates wait for review. Send `memory_instructions` only when the application gave you a rule for what to remember.
+Each ingest call stores one new Entry, except that a conversation batch identical to one you already stored returns that Entry (`deduplicated: true`), so resending a batch after a lost response is safe. `memory_status` is `candidate` unless the key holds `memory:confirm` (and, for an agent, writes directly): candidates wait for review. Send `memory_instructions` only when the application gave you a rule for what to remember.
 
 `mira.url.ingest` fetches the page on the service side; `url_fetch_failed` or `url_no_readable_content` (on the call or later on its job) means nothing was stored: offer to store pasted text with `mira.text.ingest` instead.
 
