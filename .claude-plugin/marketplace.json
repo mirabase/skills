@@ -1,6 +1,6 @@
 {
   "name": "mirabase",
-  "description": "The Mirabase plugin for Claude Code: long-term memory for agents, with skills, hooks and the MCP server for Mirabase, a file space with versions, branches and cited search.",
+  "description": "The Mirabase plugin for Claude Code: the official skills, hooks and MCP server for Mirabase, context infrastructure for agents.",
   "owner": {
     "name": "Mirabase",
     "url": "https://mirabase.io"

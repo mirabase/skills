@@ -12,7 +12,7 @@ description: Connect an agent to Mirabase and check the connection with mira.who
 
 ## Connect
 
-MCP endpoint: `<API address>/mcp` (Streamable HTTP), header `Authorization: Bearer <key>`. The API address is `https://api.mirabase.io` on Mirabase Cloud; a self-hosted server has its own (`http://127.0.0.1:4010` for a local starter) and takes keys only this way: it has no console, and neither it nor Mirabase Cloud has OAuth sign-in for MCP clients yet. The skills assume you register it as `mirabase`; the server reports itself as `mirabase-developer`. Tool definitions cost context on every turn: `/mcp?toolsets=core,history` lists only those groups (`core`, `history`, `memory`, `ingest`, `answer`; default all), and unlisted tools can still be called.
+MCP endpoint: `<API address>/mcp` (Streamable HTTP), header `Authorization: Bearer <key>`. The API address is `https://api.mirabase.io` on Mirabase Cloud; a self-hosted server has its own (`http://127.0.0.1:4010` for a local starter) and takes keys only this way: it has no console and no OAuth sign-in. Mirabase Cloud also supports OAuth sign-in for MCP clients, but the plugin's hooks call the REST API, which needs a key. The skills assume you register it as `mirabase`; the server reports itself as `mirabase-developer`. Tool definitions cost context on every turn: `/mcp?toolsets=core,history` lists only those groups (`core`, `history`, `memory`, `ingest`, `answer`; default all), and unlisted tools can still be called.
 
 | Client | How |
 | --- | --- |
