@@ -5,6 +5,8 @@ description: Build a knowledge base from a folder of documents (handbook, produc
 
 # Documents to cited answers
 
+**Toolsets:** `core`, `answer`.
+
 A knowledge base here is one Space holding a folder of documents. Questions are answered only from those documents, every answer names the files it used, and when the documents do not cover a question the answer says so.
 
 ## 1. Choose the Space

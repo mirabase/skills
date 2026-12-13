@@ -1,9 +1,11 @@
 ---
 name: mirabase-project-memory
-description: Give a coding agent memory of one repository across sessions. Keeps the repo's conventions, architecture decisions with their reasons, and where the work stopped in that repository's own Mirabase Space. Use when the user says “remember this repo's conventions for next time”, “pick up where we left off on this codebase”, “record this architecture decision”, “note where the work stands before we stop”, 「下次打开这个仓库接着做」「把这个代码库的约定和决定记下来」「收工前记下项目做到哪了」. Not for general memory questions (mirabase-memories) or answering from documents (mirabase-knowledge-base).
+description: Give a coding agent cross-session memory for one repository. Stores the repo's conventions, architecture decisions with their reasons, where work stopped, and records of how tasks were completed, in that repository's own Mirabase Space. Use when the user says “remember this repo's conventions for next time”, “pick up where we left off on this codebase”, “note where the work stands before we stop”, “turn on task capture for this repo”, 「下次打开这个仓库接着做」「把这个代码库的约定和决定记下来」「收工前记下项目做到哪了」「开启任务记录」. Not for general memory questions (mirabase-memories) or answering from documents (mirabase-knowledge-base).
 ---
 
 # Project memory for coding agents
+
+**Toolsets:** `core`, `memory` (correcting a memory).
 
 Goal: a new session in this repository learns the project's conventions, its decisions and where work stopped in a few hundred tokens, without rereading old conversations. The code itself stays in the repository: store only what the code cannot tell the next session.
 
@@ -56,6 +58,14 @@ Instead of: offset and limit.
 1. Progress: one `progress` memory per line of work, such as “2026-11-20: auth refactor done up to token refresh; next: session revocation; blocked on nothing.” If one already exists for that work, replace it with `mira.memory.correct` so there is never more than one.
 2. Conversation: `mira.conversation.ingest` with the messages not sent before, the session's `session_id` and `redact_secrets: true`. Skip it when the Mirabase plugin or the host already saves the conversation, or when saving is turned off or the user does not want it; the plugin says which at session start.
 3. Tell the user in one line what you recorded.
+
+## Task records
+
+A task record captures how a coding task was completed: the steps (dead ends removed), the commands and the verification run. The service writes it as a versioned file at `/.mirabase/tasks/<yyyy-mm>/task_<id>.md` (inside your folder when your access is limited to one) and sets its author from the key. Task records are excluded from `mira.context` and memory distillation but remain searchable.
+
+- With the Claude Code plugin, capture is off until the user enables it for the project. Only when the user asks, run `node "$CLAUDE_PLUGIN_ROOT/hooks/mirabase.mjs" experience status` in the project directory to preview what will be sent, then `experience enable` (`disable` stops capture). Once enabled, the plugin sends one record per prompt that uses tools.
+- Other agents: call `POST /v2/spaces/{s}/tasks` with the trace defined in `/v2/openapi.yaml` and an `Idempotency-Key`. Never send file contents or tool output. The limit is 200 records per key per hour; on 429 with `limit: "task_records"`, wait for `Retry-After`.
+- “How did we fix this last time?”: call `mira.search` with `path: "/.mirabase/tasks"` and the project's `space_ids`, then read the record with `mira.files.read`.
 
 ## If the key cannot write project memory
 

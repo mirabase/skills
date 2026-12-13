@@ -5,6 +5,8 @@ description: Go back to an earlier state in a Mirabase Space. Version history, d
 
 # Versions, trash and snapshots
 
+**Toolsets:** `core`, `history`.
+
 Nothing is overwritten in place: every write that changes a file adds a version, a delete moves the file to the trash, a snapshot pins every file's version at one moment. Prefer, in order: revert a file, restore from the trash, read from a snapshot.
 
 ## Safety

@@ -5,6 +5,8 @@ description: Work with files at paths in a Mirabase Space. List, read, write, ed
 
 # Files at paths
 
+**Toolsets:** `core`, `history` (versions, diff, revert, moves).
+
 A Space is a file tree. Paths are absolute (`/reports/2026-q3.md`); missing folders are created on write. Every write that changes the content adds a version, and earlier ones are kept (`mirabase-recover`); writing identical bytes adds none.
 
 ## Rules
@@ -33,6 +35,7 @@ A Space is a file tree. Paths are absolute (`/reports/2026-q3.md`); missing fold
 | Move, rename, copy, make or delete a folder | `mira.files.move` (`operations`, each with `op` mkdir, move, copy, delete or restore) | `POST /v2/spaces/{s}/tree/operations` |
 | Versions, diff, revert | `mira.files.history`, `mira.files.diff`, `mira.files.revert` (`mirabase-recover`) | `GET .../files/versions?path=` |
 | Store a PDF, image, audio file or spreadsheet | none | `PUT .../files?path=` with the bytes; over 16 MiB, `POST .../uploads` |
+| All recorded information for a file: version authors, processing, dates, related sources, usage | none | `GET /v2/spaces/{s}/files/dossier?path=` or `GET /v2/entries/{id}/dossier` |
 | Original bytes of a binary file | none | `GET .../files/content-url?path=` (signed URL, at most 5 minutes) |
 | Up to 50 small text files at once | none | `POST /v2/spaces/{s}/files/batch` |
 

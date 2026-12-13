@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { buildCatalog, CHECKOUT_HINT, engineCheckout, loadCatalog, matchRoute, toolNames } from "../evals/lib/catalog.mjs";
+import { buildCatalog, CHECKOUT_HINT, engineCheckout, loadCatalog, matchRoute, toolNames, TOOLS_SOURCE } from "../evals/lib/catalog.mjs";
 import { loadSurface } from "../evals/lib/mock-server.mjs";
 import { boundaryTargets, examplePhrases, loadSkills, parseSkill, routeMentions, skillText, toolMentions } from "../evals/lib/skills.mjs";
 import { staticFindings } from "../evals/run.mjs";
@@ -25,17 +25,17 @@ const noCheckout = checkout === undefined && `no engine checkout: ${CHECKOUT_HIN
 
 /** Every public text file of the plugin: what an agent or a developer reads. */
 function publicTexts() {
-  const files = ["README.md", "codex/AGENTS.md", ".claude-plugin/plugin.json"];
+  const files = ["README.md", "codex/AGENTS.md", ".claude-plugin/plugin.json", ...readdirSync(join(PLUGIN, "commands")).map((name) => join("commands", name))];
   for (const skill of skills) {
     files.push(join("skills", skill.dir, "SKILL.md"), ...skill.extras.map((extra) => join("skills", skill.dir, extra.name)));
   }
   return files.map((file) => ({ file, text: read(file) }));
 }
 
-test("the plugin has a router skill, eight task skills and two scenario skills", () => {
+test("the plugin has a router skill, nine task skills and two scenario skills", () => {
   assert.deepEqual([...names].sort(), [
     "mirabase", "mirabase-access", "mirabase-branches", "mirabase-files", "mirabase-knowledge-base", "mirabase-memories",
-    "mirabase-project-memory", "mirabase-recall", "mirabase-recover", "mirabase-setup", "mirabase-sync",
+    "mirabase-project-memory", "mirabase-recall", "mirabase-recover", "mirabase-setup", "mirabase-sync", "mirabase-team",
   ]);
 });
 
@@ -79,7 +79,7 @@ test("every Not-for boundary points at a skill that exists, never at itself", ()
 test("the router names every task skill, and every task skill sends back to the router for storage decisions", () => {
   const router = skills.find((skill) => skill.name === "mirabase");
   for (const name of names) if (name !== "mirabase") assert.ok(router.body.includes(`\`${name}\``), `router table lacks ${name}`);
-  for (const name of ["setup", "files", "recover", "branches", "sync", "recall", "memories", "access"]) {
+  for (const name of ["setup", "files", "recover", "branches", "sync", "recall", "memories", "access", "team"]) {
     assert.ok(router.description.includes(name), `router description should name ${name}`);
   }
 });
@@ -143,9 +143,12 @@ test("the text markers the recall skill describes are the ones the engine writes
   assert.ok(compact.includes('"Memory:"'));
 });
 
-test("the live evaluation's MCP surface lists the same tools as the catalog", () => {
+test("the live evaluation's MCP surface lists every catalog tool, and optional tools only from the catalog", () => {
+  // The surface is exported with production's switches, so it may also list tools behind a switch (mcp_optional_tools).
   const surface = loadSurface();
-  assert.deepEqual(surface.tools.map((tool) => tool.name).sort(), catalog.mcp_tools.map((tool) => tool.name).sort());
+  const listed = surface.tools.map((tool) => tool.name);
+  for (const tool of catalog.mcp_tools) assert.ok(listed.includes(tool.name), `surface lacks ${tool.name}`);
+  for (const name of listed) assert.ok(toolNames(catalog).has(name), `surface lists ${name}, which the catalog does not know`);
   assert.match(surface.instructions, /mira\.context/);
 });
 
@@ -195,6 +198,58 @@ test("the plugin version matches the hook script and the README lists every skil
   assert.equal(manifest.version, hookVersion);
   const readme = read("README.md");
   for (const name of names) assert.ok(readme.includes(`\`${name}\``), `README lacks ${name}`);
+});
+
+// The plugin's commands run its scripts from where the plugin is installed: a path relative to the user's project does not
+// exist there. Each names a script the plugin ships and a subcommand that script knows.
+test("every command runs a script of the plugin through ${CLAUDE_PLUGIN_ROOT}, with a subcommand the script knows", () => {
+  const commands = readdirSync(join(PLUGIN, "commands")).filter((name) => name.endsWith(".md"));
+  assert.ok(commands.length >= 3, commands.join(", "));
+  for (const name of commands) {
+    const text = read(join("commands", name));
+    const front = /^---\n([\s\S]*?)\n---\n/u.exec(text)?.[1] ?? "";
+    assert.match(front, /^description: \S/mu, `${name} has a description`);
+    const runs = [...text.matchAll(/node "\$\{CLAUDE_PLUGIN_ROOT\}\/(bin\/[a-z-]+\.mjs)" ([a-z]+)/gu)];
+    assert.ok(runs.length > 0, `${name} runs a plugin script through \${CLAUDE_PLUGIN_ROOT}`);
+    for (const [, script, sub] of runs) {
+      assert.ok(existsSync(join(PLUGIN, script)), `${name}: ${script} exists`);
+      const known = /const COMMANDS = \{([^}]*)\}/u.exec(read(script))?.[1] ?? "";
+      assert.ok(known.split(/[,\s:]+/u).includes(sub), `${name}: ${script} knows ${sub}`);
+    }
+    assert.doesNotMatch(text.replaceAll("${CLAUDE_PLUGIN_ROOT}/bin/", ""), /node bin\//u, `${name} uses no project-relative path`);
+  }
+  for (const file of ["README.md", "skills/mirabase-team/SKILL.md"]) assert.doesNotMatch(read(file), /node bin\//u, `${file} uses no project-relative path`);
+});
+
+// The plugin's version is the release it ships with: the latest version in the export manifest's publishedVersions. A
+// release that adds a version there and leaves the plugin behind fails here, so a host that pins the plugin by version
+// sees each release. The exported repository has no export manifest; there the check is skipped.
+const EXPORT_MANIFEST = join(PLUGIN, "..", "..", "scripts", "oss", "manifest.json");
+const semver = (v) => v.split(".").map(Number);
+const newest = (versions) => [...versions].sort((a, b) => { const [x, y] = [semver(a), semver(b)]; return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; }).at(-1);
+test("the plugin version is the latest published release", { skip: !existsSync(EXPORT_MANIFEST) && "no export manifest (exported repository)" }, () => {
+  const published = JSON.parse(readFileSync(EXPORT_MANIFEST, "utf8")).publishedVersions;
+  assert.ok(Array.isArray(published) && published.every((v) => /^\d+\.\d+\.\d+$/u.test(v)), "publishedVersions are plain x.y.z");
+  assert.equal(JSON.parse(read(".claude-plugin/plugin.json")).version, newest(published));
+});
+
+// An agent host calls only the tools the server listed, so a client that narrows `/mcp` with `?toolsets=` must list every
+// toolset a skill relies on. Each skill names them on a "Toolsets:" line under its title; the toolset of each tool comes
+// from the engine source (`group:` in developer-tools.ts).
+test("each skill names the toolsets of the MCP tools it uses", { skip: noCheckout }, () => {
+  const source = readFileSync(join(checkout, TOOLS_SOURCE), "utf8");
+  const groupOf = new Map([...source.matchAll(/name: "(mira\.[a-z._]+)"[^\n]*?group: "([a-z]+)"/gu)].map((m) => [m[1], m[2]]));
+  assert.ok(groupOf.size >= 30, `found ${groupOf.size} tools with a toolset`);
+  for (const skill of skills) {
+    const line = /^\*\*Toolsets:\*\* (.+)$/mu.exec(skillText(skill))?.[1];
+    assert.ok(line, `${skill.name} has a Toolsets line`);
+    const named = new Set([...line.matchAll(/`([a-z]+)`/gu)].map((m) => m[1]));
+    assert.ok(named.has("core"), `${skill.name} names core`);
+    for (const tool of toolMentions(skillText(skill))) {
+      const group = groupOf.get(tool);
+      if (group !== undefined) assert.ok(named.has(group), `${skill.name} uses ${tool} (toolset ${group}) but its Toolsets line does not name ${group}`);
+    }
+  }
 });
 
 test("parseSkill rejects a file without frontmatter", () => {

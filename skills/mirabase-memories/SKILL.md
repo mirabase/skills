@@ -1,9 +1,11 @@
 ---
 name: mirabase-memories
-description: Keep, correct, review and forget memories in Mirabase. A memory is a one-sentence preference, decision or progress note with a scope (agent, project or account); distilled candidates wait for review. Use when the user says “remember that our fiscal year starts in April”, “always use metric units”, “that's wrong, it's Hangzhou now”, “what do you remember about me?”, “forget my old address”, 「记住我喜欢简短的回答」「不对，改成周五」「你记了我什么」「把这条忘掉」「确认这条候选记忆」. Not for documents or tables (mirabase-files), answering from stored material (mirabase-recall) or a repository's ongoing project memory (mirabase-project-memory).
+description: Keep, correct, review and forget memories in Mirabase; read the user's profile (preferences, goals) and check whether a memory was replaced. A memory is a single scoped statement (agent, project or account). Use when the user says “remember that our fiscal year starts in April”, “always use metric units”, “that's wrong, it's Hangzhou now”, “what do you remember about me?”, “forget my old address”, 「记住我喜欢简短的回答」「记住这个决定」「不对，改成周五」「你记了我什么」「看看我的画像」「把这条忘掉」「确认这条候选记忆」. Not for documents or tables (mirabase-files), answering from stored material (mirabase-recall) or a repository's ongoing project memory (mirabase-project-memory).
 ---
 
 # Memories
+
+**Toolsets:** `core`, `memory`, `history` (deleting and restoring a written memory).
 
 A memory is one self-contained statement that stays true beyond this conversation: “The team releases on Thursdays.” Documents and tables are files (`mirabase-files`); whole conversations are ingested and the service distills memories from them (`mirabase`).
 
@@ -26,9 +28,12 @@ A memory is one self-contained statement that stays true beyond this conversatio
 | Asks you to forget something | `mira.memory.list` to find it, confirm which if unclear, `mira.memory.forget` |
 | Regrets a forget (“bring that memory back”) | `mira.memory.list` with `status: "forgotten"`, then `mira.memory.restore` |
 | Asks what is remembered | `mira.memory.list` (exact) or `mira.search` with `include: ["memory"]` (by meaning) |
+| Asks what you know about them, or starts a task that depends on the person | `mira.profile.get` (where listed) |
+| Asks whether a memory is still current, or what it replaced | `mira.memory.related` (where listed) |
 | Says a candidate is right or wrong | `mira.memory.review` with `confirm` or `reject` |
 | Asks where a memory came from | `mira.memory.get` (where available) or `GET /v2/memories/{id}/provenance` |
-| Said “forget …” in a conversation that was ingested | Nothing: it is applied when the conversation is processed. `GET /v2/forget-requests` lists what it withdrew |
+| Said “forget …” in a conversation sent with `mira.conversation.ingest` | Stored as a candidate, not applied; confirm with the user, then call `mira.memory.forget` |
+| Said “forget …” in a conversation sent by a backend over REST | Applied during processing if that key confirms memories directly. `GET /v2/forget-requests` lists what was withdrawn |
 | Wants such a forget taken back | `POST /v2/forget-requests/{request_id}/undo` (ask first) |
 | Asks what was remembered at an earlier time | `mira.memory.list` with `as_of` (RFC 3339) |
 | Stops work unfinished | A `progress` memory, or one state file |
@@ -69,7 +74,7 @@ The MCP server's instructions name the scopes this key can write; `mira.whoami` 
 
 ## Forget requests in conversations
 
-When the user says in a conversation that you ingest (“forget my old address”, 「把我之前的地址忘掉」), the service records a request to forget and retires the memories it covers; the conversation itself stays stored. Over REST:
+When the user says “forget my old address” (「把我之前的地址忘掉」) in a conversation sent over REST by a key that confirms memories directly, the service records a forget request and retires the covered memories; the conversation remains stored. When sent via `mira.conversation.ingest`, the request is stored only as a candidate. List requests over REST:
 
 ```bash
 curl -sS -H "Authorization: Bearer $MIRABASE_API_KEY" "${MIRABASE_API_URL:-https://api.mirabase.io}/v2/forget-requests?space_id=default"
@@ -80,6 +85,14 @@ Each request lists the memories it retired (empty where the deployment only reco
 ## Review candidates
 
 `mira.memory.list` with `status: "candidate"` (not used in retrieval until confirmed). Show them; on the user's word, `mira.memory.review` with `decision: "confirm"` or `"reject"`. A rejected sentence is not distilled again in that Space.
+
+## Profile and related memories
+
+These two tools are listed only on deployments with memory profiles and memory linking on (the hosted service has both). If they are missing from your tools, use `mira.memory.list`.
+
+- `mira.profile.get` (`space_id`; `scope: "agent"` for private agent memories; `sections` from `identity`, `preferences`, `goals`, `ways_of_working`, `relationships`) returns the Space's standing memories about the person, one per line with its id. No text is generated; to change a line, correct or forget that memory. The same text is available at `/.mirabase/memory/PROFILE.md`.
+- `mira.memory.related` with `memory_id` lists linked memories, one per line: the value it replaced or was replaced by, memories merged into it, and memories based on the same quote. Call it before relying on a memory that may be outdated.
+- A memory distilled from a file tracks the file: when an edit replaces a value, the old memory becomes `superseded` and its `replaced_by` references the current one. Use the current value.
 
 ## Progress and the memory index
 

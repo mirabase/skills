@@ -5,6 +5,8 @@ description: Keep a local folder and a Mirabase Space synchronized with the mira
 
 # Sync, mount and change feeds
 
+**Toolsets:** `core`.
+
 Tools that only understand a local folder (compilers, test runners, editors) can work on a Space through the `mirabase` CLI. Programs that react to changes use the change feed or webhooks.
 
 ## Is the CLI available?

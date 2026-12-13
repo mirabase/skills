@@ -5,6 +5,8 @@ description: Give each agent or sub-agent the least access it needs in Mirabase.
 
 # Least-privilege access for agents
 
+**Toolsets:** `core`, `history` (directory moves).
+
 Each agent should act as its own principal with its own key: its permissions, memory and audit trail are then its own, and revoking it affects no one else.
 
 ## Safety

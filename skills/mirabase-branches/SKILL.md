@@ -5,6 +5,8 @@ description: Let an agent change many files on a Mirabase branch, save checkpoin
 
 # Branches, checkpoints, review and merge
 
+**Toolsets:** `core`, `history`.
+
 A branch is a private layer over a Space: writes with `branch` land on it and main is untouched until a merge. Reads on a branch show its changes plus main's latest for everything else. Branch content is not indexed, so search and context see it only after the merge.
 
 Use a branch when an agent changes more than one or two files, when the change should be reviewed first, or when the work may be thrown away.

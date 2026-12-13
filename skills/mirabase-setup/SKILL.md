@@ -5,6 +5,8 @@ description: Connect an agent to Mirabase and check the connection with mira.who
 
 # Connect and check
 
+**Toolsets:** `core`. Tools of other toolsets (`history`, `memory`, `answer`) appear below only as examples.
+
 ## Safety
 
 - The key lives in `MIRABASE_API_KEY`. Never print, echo, paste, write, commit or remember it. To identify it, show `key.prefix` from `mira.whoami`.
@@ -12,7 +14,7 @@ description: Connect an agent to Mirabase and check the connection with mira.who
 
 ## Connect
 
-MCP endpoint: `<API address>/mcp` (Streamable HTTP), header `Authorization: Bearer <key>`. The API address is `https://api.mirabase.io` on Mirabase Cloud; a self-hosted server has its own (`http://127.0.0.1:4010` for a local starter) and takes keys only this way: it has no console and no OAuth sign-in. Mirabase Cloud also supports OAuth sign-in for MCP clients, but the plugin's hooks call the REST API, which needs a key. The skills assume you register it as `mirabase`; the server reports itself as `mirabase-developer`. Tool definitions cost context on every turn: `/mcp?toolsets=core,history` lists only those groups (`core`, `history`, `memory`, `ingest`, `answer`; default all), and unlisted tools can still be called.
+MCP endpoint: `<API address>/mcp` (Streamable HTTP), header `Authorization: Bearer <key>`. The API address is `https://api.mirabase.io` on Mirabase Cloud; a self-hosted server has its own (`http://127.0.0.1:4010` for a local starter) and takes keys only this way: it has no OAuth sign-in. Mirabase Cloud also supports OAuth sign-in for MCP clients, but the plugin's hooks call the REST API, which needs a key. The skills assume you register it as `mirabase`; the server reports itself as `mirabase-developer`. Tool definitions cost context on every turn: `/mcp?toolsets=core,history` lists only those groups (`core`, `history`, `memory`, `ingest`, `answer`, and `knowledge` where the deployment has it; default all). Unlisted tools are not available to your agent unless it calls the server directly: hosts such as Claude Code and Codex call only the tools the server listed. Each skill names the toolsets it needs at its top; list all of them for the skills you use.
 
 | Client | How |
 | --- | --- |

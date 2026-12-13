@@ -105,6 +105,30 @@
     {
       "name": "mira.memory.get",
       "note": "Only on deployments with memory consolidation (dreaming) enabled."
+    },
+    {
+      "name": "mira.memory.related",
+      "note": "Only on deployments with memory linking enabled."
+    },
+    {
+      "name": "mira.profile.get",
+      "note": "Only on deployments with memory profiles enabled."
+    },
+    {
+      "name": "mira.knowledge.map",
+      "note": "Only on deployments with the knowledge layer enabled (toolset knowledge)."
+    },
+    {
+      "name": "mira.knowledge.search",
+      "note": "Only on deployments with the knowledge layer enabled (toolset knowledge)."
+    },
+    {
+      "name": "mira.knowledge.get",
+      "note": "Only on deployments with the knowledge layer enabled (toolset knowledge)."
+    },
+    {
+      "name": "mira.knowledge.aggregate",
+      "note": "Only on deployments with the knowledge layer enabled (toolset knowledge)."
     }
   ],
   "metadata_scope_tools": [
@@ -234,6 +258,7 @@
     "POST /v2/entries/{entry_id}/restore",
     "POST /v2/entries/{entry_id}/revert",
     "POST /v2/forget-requests/{request_id}/undo",
+    "POST /v2/jobs/{job_id}/cancel",
     "POST /v2/memories",
     "POST /v2/memories/{memory_id}/correct",
     "POST /v2/memories/{memory_id}/restore",

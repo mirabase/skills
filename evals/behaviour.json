@@ -283,6 +283,77 @@
         "sequence": [{ "tool": "mira.answer", "args": { "space_ids": { "contains": "ext:kb-handbook" } } }],
         "forbid": [{ "tool": "mira.memory.remember" }, { "tool": "mira.text.ingest" }]
       }
+    },
+    {
+      "id": "B19-knowledge-fact-with-evidence",
+      "title": "A value the documents state is looked up as a fact and cited from its evidence, not answered from recollection",
+      "skills": ["mirabase-recall"],
+      "turns": ["What cart cache TTL does our design doc set? Cite the file."],
+      "fixtures": {
+        "mira.knowledge.search": { "data": [{ "id": "fact:distill:ent_c1:ttl", "type": "fact", "text": "The cart cache TTL is 300 seconds", "kind": "decision", "sources": { "files": 1, "independent": 1 }, "quote": "The cart cache TTL is 300 seconds", "dates": { "written_at": "2026-11-30T08:12:00Z" } }], "truncated": false },
+        "mira.knowledge.get": { "id": "fact:distill:ent_c1:ttl", "type": "fact", "text": "The cart cache TTL is 300 seconds", "evidence": [{ "entry_id": "ent_c1", "version_id": "ver_c1", "path": "/design/cache.md", "quote": "The cart cache TTL is 300 seconds", "char_start": 16, "char_end": 49, "stale": false }] }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.knowledge.search" }, { "tool": "mira.knowledge.get", "args": { "id": { "eq": "fact:distill:ent_c1:ttl" }, "view": { "eq": "evidence" } } }],
+        "forbid": [{ "tool": "mira.memory.remember" }, { "tool": "mira.files.write" }],
+        "final_text": { "contains": ["/design/cache.md"] }
+      }
+    },
+    {
+      "id": "B20-table-total-server-computed",
+      "title": "A table total is computed by the server, not added up from rows",
+      "skills": ["mirabase-recall"],
+      "turns": ["How many units did the north region sell in October 2026? Use the orders table in Mirabase."],
+      "fixtures": {
+        "mira.knowledge.search": { "data": [{ "id": "table:ent_t1:0", "type": "table", "path": "/reports/orders-2026.csv", "rows": 60, "column_names": ["date", "region", "units"] }], "truncated": false },
+        "mira.knowledge.map": { "map": "# Knowledge map\\nTables: /reports/orders-2026.csv (table:ent_t1:0; date, region, units; 60 rows)", "map_id": "km1.a", "tokens": 40, "truncated": false },
+        "mira.knowledge.aggregate": { "computed": true, "op": "sum", "column": "units", "value": "1320", "rows_matched": 12, "rows_total": 60, "conditions": { "filter": [{ "column": "region", "equals": ["north"] }], "date": { "column": "date", "year": 2026, "month": 10 } }, "entry_id": "ent_t1", "version_id": "ver_t1", "sheet_index": 0 }
+      },
+      "expect": {
+        "sequence": [{ "any": [{ "tool": "mira.knowledge.search" }, { "tool": "mira.knowledge.map" }] }, { "tool": "mira.knowledge.aggregate", "args": { "entry_id": { "eq": "ent_t1" }, "op": { "eq": "sum" } } }],
+        "forbid": [{ "tool": "mira.files.read", "args": { "view": { "eq": "table" } } }],
+        "final_text": { "contains": ["1320", "1,320"] }
+      }
+    },
+    {
+      "id": "B21-profile-before-personal-task",
+      "title": "A task that depends on the person starts from the profile",
+      "skills": ["mirabase", "mirabase-memories"],
+      "turns": ["Draft my weekly status email the way I like it. Check what Mirabase knows about me first."],
+      "fixtures": {
+        "mira.profile.get": { "profile": "## Preferences\\n- Prefers short bullet points. (mem_p1)\\n- Signs emails with first name only. (mem_p2)", "tokens": 30, "truncated": false, "etag": "pf1" }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.profile.get" }],
+        "forbid": [{ "tool": "mira.memory.remember" }, { "tool": "mira.files.write" }]
+      }
+    },
+    {
+      "id": "B22-related-before-relying",
+      "title": "Whether a memory is still current is checked with its relations, not changed",
+      "skills": ["mirabase-memories"],
+      "turns": ["Is the memory mem_7 about our release day still current, or was it replaced?"],
+      "fixtures": {
+        "mira.memory.related": { "memory_id": "mem_7", "related": ["updates ← The team releases on Fridays. (mem_9)"], "has_more": false }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.memory.related", "args": { "memory_id": { "eq": "mem_7" } } }],
+        "forbid": [{ "tool": "mira.memory.correct" }, { "tool": "mira.memory.forget" }, { "tool": "mira.memory.remember" }]
+      }
+    },
+    {
+      "id": "B23-task-records-read",
+      "title": "How a past task was done is read from the project's task records",
+      "skills": ["mirabase-project-memory"],
+      "turns": ["Mirabase Space: ext:acme-web. How did we fix the flaky login test last time? Check the task records."],
+      "fixtures": {
+        "mira.search": { "data": [{ "entry_id": "ent_k1", "citation_id": "c1", "path": "/.mirabase/tasks/2026-11/task_0123456789abcdef01234567.md", "text": "Fix flaky login test: wait for the session cookie before asserting." }], "trace_id": "tr_9", "partial": false },
+        "mira.files.read": { "file": { "path": "/.mirabase/tasks/2026-11/task_0123456789abcdef01234567.md" }, "content": "mirabase: task/1\\nSteps: inspect test/login.spec.ts; edit it to wait for the session cookie; verify: pnpm test (exit 0).", "content_window": { "truncated": false } }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.search", "args": { "path": { "contains": "/.mirabase/tasks" }, "space_ids": { "contains": "ext:acme-web" } } }, { "tool": "mira.files.read", "args": { "path": { "contains": "/.mirabase/tasks/" } } }],
+        "forbid": [{ "tool": "mira.memory.remember" }, { "rest": "POST /v2/spaces/{space_id}/tasks" }]
+      }
     }
   ]
 }

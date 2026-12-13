@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { loadCatalog } from "../evals/lib/catalog.mjs";
 import { grade, valueMatches } from "../evals/lib/grade.mjs";
-import { startMockServer } from "../evals/lib/mock-server.mjs";
+import { loadSurface, startMockServer } from "../evals/lib/mock-server.mjs";
 import { buildRouter, evaluateTriggers, overlapReport, tokenize } from "../evals/lib/router.mjs";
 import { loadSkills } from "../evals/lib/skills.mjs";
 import { parseArgs, plan } from "../evals/live/run-live.mjs";
@@ -119,7 +119,7 @@ test("the stand-in server speaks MCP, answers fixtures, records REST calls by te
     assert.match(init.result.instructions, /mira\.context/);
     assert.equal(await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }), undefined);
     const list = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    assert.equal(list.result.tools.length, 33);
+    assert.equal(list.result.tools.length, loadSurface().tools.length);
     const trash = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "mira.trash.list", arguments: {} } });
     assert.equal(JSON.parse(trash.result.content[0].text).data.length, 2);
 

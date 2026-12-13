@@ -111,9 +111,32 @@
     { "id": "k-zh-3", "lang": "zh", "prompt": "产品文档更新了，重新同步一下知识库。", "expect": "mirabase-knowledge-base" },
     { "id": "k-zh-4", "lang": "zh", "prompt": "拿这批 FAQ 和政策文件搭一个客服知识库。", "expect": "mirabase-knowledge-base" },
 
+    { "id": "g-en-1", "lang": "en", "prompt": "What does our spec say the cart cache TTL is? Give me the source.", "expect": "mirabase-recall" },
+    { "id": "g-en-2", "lang": "en", "prompt": "Add up the units sold in October from the orders table in Mirabase.", "expect": "mirabase-recall" },
+    { "id": "g-en-3", "lang": "en", "prompt": "Give me an overview of what this Mirabase space holds: documents, tables, topics.", "expect": "mirabase-recall" },
+    { "id": "g-zh-1", "lang": "zh", "prompt": "文档里写的接口超时是多少秒？给出处。", "expect": "mirabase-recall" },
+    { "id": "g-zh-2", "lang": "zh", "prompt": "把订单表里北区十月的销量加总一下。", "expect": "mirabase-recall" },
+    { "id": "g-zh-3", "lang": "zh", "prompt": "这个空间里都有哪些资料和表格？", "expect": "mirabase-recall" },
+
+    { "id": "o-en-1", "lang": "en", "prompt": "Show me my profile in Mirabase: what do you know about my preferences and goals?", "expect": "mirabase-memories" },
+    { "id": "o-en-2", "lang": "en", "prompt": "Is the memory about our release day still current, or was it replaced by a newer one?", "expect": "mirabase-memories" },
+    { "id": "o-zh-1", "lang": "zh", "prompt": "看看 Mirabase 里我的画像，你都知道我哪些偏好？", "expect": "mirabase-memories" },
+
+    { "id": "t-en-1", "lang": "en", "prompt": "Turn on task capture for this repository so Mirabase records how each task was done.", "expect": "mirabase-project-memory" },
+    { "id": "t-en-2", "lang": "en", "prompt": "How did we fix the flaky login test last time? Check this repo's task records.", "expect": "mirabase-project-memory" },
+    { "id": "t-zh-1", "lang": "zh", "prompt": "打开这个仓库的任务记录，把每次任务怎么做的存到 Mirabase。", "expect": "mirabase-project-memory" },
+
     { "id": "n-en-1", "lang": "en", "prompt": "What's the weather in Shanghai tomorrow?", "expect": null },
     { "id": "n-en-2", "lang": "en", "prompt": "Write a Python function that reverses a linked list.", "expect": null },
     { "id": "n-en-3", "lang": "en", "prompt": "Summarize this paragraph in one sentence.", "expect": null },
+    { "id": "tm-en-1", "lang": "en", "prompt": "Another Claude session in this repo is editing README.md right now. What should I do before I change it?", "expect": "mirabase-team" },
+    { "id": "tm-en-2", "lang": "en", "prompt": "Pick up from the handoff the last session left and keep going.", "expect": "mirabase-team" },
+    { "id": "tm-en-3", "lang": "en", "prompt": "I run four parallel agents in separate worktrees. Set up Mirabase so they can see each other's work.", "expect": "mirabase-team" },
+    { "id": "tm-en-4", "lang": "en", "prompt": "My write to the shared file failed with 428 precondition_required. Why?", "expect": "mirabase-team" },
+    { "id": "tm-zh-1", "lang": "zh", "prompt": "另一个会话也在改 README，我现在该怎么办？", "expect": "mirabase-team" },
+    { "id": "tm-zh-2", "lang": "zh", "prompt": "读一下上一个 Agent 留下的交接，接着往下做。", "expect": "mirabase-team" },
+    { "id": "tm-zh-3", "lang": "zh", "prompt": "我开了好几个 worktree 并行跑 Agent，帮我配好 Mirabase 让它们互相知道谁在改什么。", "expect": "mirabase-team" },
+    { "id": "tm-zh-4", "lang": "zh", "prompt": "收工前给下一个会话留个交接。", "expect": "mirabase-team" },
     { "id": "n-zh-1", "lang": "zh", "prompt": "帮我把这段英文翻译成中文。", "expect": null },
     { "id": "n-zh-2", "lang": "zh", "prompt": "今天上海天气怎么样？", "expect": null },
     { "id": "n-zh-3", "lang": "zh", "prompt": "写一首关于秋天的短诗。", "expect": null }
