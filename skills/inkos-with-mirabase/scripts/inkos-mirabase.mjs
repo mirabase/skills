@@ -562,10 +562,14 @@ async function main() {
   return args.command === "context" ? context(args) : mirror(args);
 }
 
+// The exit code is set, not forced with process.exit(): when stdout is a pipe or socket the reader has not emptied
+// yet, the lines still queued would be dropped, and a long list of changes would end mid-way.
 main().then(
-  (code) => process.exit(code),
+  (code) => {
+    process.exitCode = code;
+  },
   (error) => {
     console.error(error.message);
-    process.exit(error instanceof UsageError ? 2 : 1);
+    process.exitCode = error instanceof UsageError ? 2 : 1;
   },
 );

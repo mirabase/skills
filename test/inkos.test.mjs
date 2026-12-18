@@ -329,6 +329,25 @@ test("mirror --dry-run lists what would be mirrored, leaves out InkOS's rebuilda
   assert.equal(requests.length, 0);
 });
 
+test("the script's output reaches a reader that is slower than the script, to the last line", () => {
+  makeRemote();
+  const project = makeProject();
+  const count = 6000; // about 140 KB of listing, more than a pipe holds
+  for (let number = 2; number <= count; number += 1) writeFileSync(join(project.book, "chapters", `${String(number).padStart(5, "0")}_c.md`), "x\n");
+  // The reader starts after a second, when the script has long finished writing: lines still queued at its exit must
+  // not be dropped.
+  const result = spawnSync("/bin/sh", ["-c", '"$0" "$@" | { sleep 1; cat; }', process.execPath, SCRIPT, "mirror", "--project", project.root, "--book", BOOK, "--space", SPACE, "--mirabase", join(cliDir, "mirabase"), "--dry-run"], {
+    env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: tmpdir() },
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trimEnd().split("\n");
+  assert.match(lines[0], /^would mirror \d+ files/);
+  assert.equal(lines.length - 1, Number(/^would mirror (\d+) files/.exec(lines[0])[1]), "every listed file arrives");
+  assert.ok(result.stdout.includes(`/chapters/${String(count).padStart(5, "0")}_c.md`));
+});
+
 test("mirror finds the book in InkOS 2.0's layout", async () => {
   makeRemote();
   const project = makeProject("2.0");
