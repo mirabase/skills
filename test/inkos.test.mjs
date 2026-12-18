@@ -302,6 +302,18 @@ test("the skill keeps the book folder InkOS's: no sync or mount on it, both layo
   for (const marker of ["--adopt", "branch_limit_reached", "merge_too_large", ".inkos-mirror.json"]) assert.ok(text.includes(marker), marker);
 });
 
+test("the skill's way out of a refused merge closes the branch, and its mirror without the CLI keeps the record in step", () => {
+  const text = skillText(skill);
+  // A deletion of a file the key may not change cannot become a proposal: the agent merges the rest and closes the branch.
+  assert.match(text, /a deletion cannot become a proposal/i);
+  assert.match(text, /`paths`[^.]*except the deleted/i);
+  assert.match(text, /`action: "abandon"`/);
+  // Without the CLI the agent updates the record on the same branch, with each written file's sha256 from the diff.
+  assert.ok(!text.includes("Leave `/.inkos-mirror.json` to the script"), "the record is not left behind");
+  assert.match(text, /`sha256` from `mira\.branches` with `action: "diff"`/);
+  assert.match(text, /`\/\.inkos-mirror\.json`[^.]*same branch/);
+});
+
 // --- mirror --------------------------------------------------------------------------------------------------------
 
 test("mirror --dry-run lists what would be mirrored, leaves out InkOS's rebuildable and internal files, and calls nothing", async () => {
@@ -683,6 +695,8 @@ test("a merge refused for review says how to propose the change instead, and kee
   assert.match(result.stderr, /proposal_required/);
   assert.match(result.stderr, /mira\.branches\.change/);
   assert.match(result.stderr, /br_0/);
+  assert.match(result.stderr, /A deletion cannot become a proposal/, "says what to do when the proposal merge is refused too");
+  assert.match(result.stderr, /abandon/);
   assert.equal(branchStates().br_0, "active");
 });
 

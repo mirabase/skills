@@ -542,7 +542,7 @@ function mergeBranch(cli, branch, space, message, paths) {
       const error = new Error(
         `mirabase branch merge ${branch} failed:\n${text}` +
           (review
-            ? `\nThe key may not change some of these files directly. Merge branch ${branch}, which is kept for this, with mira.branches.change (action merge), which proposes them to the Space owner for review.`
+            ? `\nThe key may not change some of these files directly. Merge branch ${branch}, which is kept for this, with mira.branches.change (action merge), which proposes changed files to the Space owner for review. A deletion cannot become a proposal: if that merge is refused too, merge it with paths, leaving out the files it deletes (listed above), then abandon the branch.`
             : ""),
       );
       error.keepBranch = review;
