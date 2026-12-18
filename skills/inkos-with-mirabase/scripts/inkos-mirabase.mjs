@@ -24,7 +24,7 @@
 // Exit codes: 0 done; 1 failed, nothing merged (but earlier batches of a batched merge); 2 wrong arguments; 3 mirrored,
 // but some files were held back.
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -253,19 +253,35 @@ function runCli(cli, cliArgs, env) {
   return result;
 }
 
-/** Runs `mirabase sync --once` on the staging folder and returns the branch it synced with. */
-function sync(cli, stage, space, env) {
-  const result = runCli(cli, ["sync", stage, "--space", space, "--once"], env);
+/** Opens the run's branch from main and returns its id. The run creates it itself, before any sync, so that it always
+ * knows the branch it has to close: a sync that fails part way has already used it. */
+function createBranch(cli, space, env) {
+  const time = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+  const name = `inkos-mirror-${time}-${randomBytes(3).toString("hex")}`;
+  const result = runCli(cli, ["branch", "create", name, "--space", space], env);
   const text = (result.stderr + result.stdout).trim();
   if (result.status !== 0) {
     const limit = /branch_limit_reached/.test(text)
-      ? `\nThe Space holds as many open branches as it may. List them with \`mirabase branch list --space ${quote(space)}\` and, with the user's yes, abandon old mirror branches (named sync-<host>-<time>).`
+      ? `\nThe Space holds as many open branches as it may. List them with \`mirabase branch list --space ${quote(space)}\` and, with the user's yes, abandon old mirror branches (named inkos-mirror-<time>).`
       : "";
-    throw new Error(`mirabase sync failed (exit ${result.status}):\n${text}${limit}`);
+    throw new Error(`mirabase branch create failed (exit ${result.status}):\n${text}${limit}`);
   }
-  const branch = /changes are on branch (\S+?);/.exec(result.stdout)?.[1] ?? /the branch (\S+) has no new changes/.exec(result.stdout)?.[1];
-  if (!branch) throw new Error(`could not read the branch from the output of mirabase sync:\n${result.stdout.trim()}`);
-  return branch;
+  let id;
+  try {
+    id = JSON.parse(result.stdout).id;
+  } catch {
+    // Not the CLI's JSON: reported below.
+  }
+  if (typeof id !== "string" || id === "") {
+    throw new Error(`could not read the id of branch ${name} from the output of mirabase branch create; abandon it with the user's yes (mirabase branch list --space ${quote(space)}):\n${result.stdout.trim()}`);
+  }
+  return id;
+}
+
+/** Runs `mirabase sync --once` on the staging folder with the run's branch. */
+function sync(cli, stage, space, branch, env) {
+  const result = runCli(cli, ["sync", stage, "--space", space, "--branch", branch, "--once"], env);
+  if (result.status !== 0) throw new Error(`mirabase sync failed (exit ${result.status}):\n${(result.stderr + result.stdout).trim()}`);
 }
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -387,8 +403,8 @@ async function mirror(args) {
   const cli = args.mirabase ?? "mirabase";
   runCli(cli, ["version"], process.env);
 
-  // A new staging folder and CLI state each time: the first sync opens a new branch from main, and the book folder
-  // itself is never handed to the CLI, which would write the Space's files into it.
+  // A new branch, staging folder and CLI state each time: the first sync pulls main into the staging folder, and the
+  // book folder itself is never handed to the CLI, which would write the Space's files into it.
   const work = mkdtempSync(join(tmpdir(), "inkos-mirror-"));
   const stage = join(work, "space");
   const env = { ...process.env, MIRABASE_STATE_DIR: join(work, "state") };
@@ -396,7 +412,8 @@ async function mirror(args) {
   let keepBranch = false; // true when the branch must stay: merged, waiting for the user's review, or kept for proposals
   try {
     await mkdir(stage);
-    branch = sync(cli, stage, args.space, env); // pulls main into the staging folder
+    branch = createBranch(cli, args.space, env);
+    sync(cli, stage, args.space, branch, env); // pulls main into the staging folder
     const record = await readRecord(stage);
     const { next, changes, heldBack } = await applyBook(stage, book, record, adopt);
     if (JSON.stringify(next, Object.keys(next).sort()) !== JSON.stringify(record, Object.keys(record).sort())) {
@@ -408,7 +425,7 @@ async function mirror(args) {
     for (const path of adopt) if (!changes.some((change) => change.path === path)) console.log(`--adopt ${path}: nothing held back there; left as it is`);
     if (changes.length === 0) console.log(`nothing to mirror: ${args.space} already has this book's files`);
     else {
-      sync(cli, stage, args.space, env);
+      sync(cli, stage, args.space, branch, env);
       for (const change of changes) console.log(`  ${change.line}`);
       // The record goes last, so a batch that fails never leaves it ahead of the files.
       const paths = changes.map((change) => change.path).filter((path) => path !== `/${RECORD}`);

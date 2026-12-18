@@ -65,7 +65,7 @@ description: Write novels with InkOS on top of Mirabase. Before a chapter, read 
 | `mirror` exits 1 naming `.write.lock` | InkOS is writing this book, or started while the mirror read it. Run it again when InkOS is done. A lock InkOS left behind (its process gone, or no heartbeat for three minutes) does not stop the mirror. |
 | `mirror` exits 2 | Wrong option, message or book: the message says which. Both book layouts are looked for. |
 | `merge_conflict` (409) | Main changed while the mirror ran; its branch was abandoned. Run the mirror again. |
-| `branch_limit_reached` (409) | The book Space has as many open branches as it may. `mirabase branch list --space <book Space>`, show the user the old mirror branches (`sync-<host>-<time>`), and abandon them on their yes. |
+| `branch_limit_reached` (409) | The book Space has as many open branches as it may. `mirabase branch list --space <book Space>`, show the user the old mirror branches (`inkos-mirror-<time>`), and abandon them on their yes. |
 | `merge_too_large` (409) | A branch of over 1000 files merged at once, such as a long book's first mirror. Abandon it and run the mirror with `--merge`, which merges in batches. |
 | `mirabase` or `inkos` not found | Tell the user the install command (`npm install -g @mirabase/cli`; `npm install -g @actalk/inkos`) and install only if they agree. |
 | 403 on `mira.context` | The key cannot read one of the Spaces. Ask the user; do not drop the Space silently. |
