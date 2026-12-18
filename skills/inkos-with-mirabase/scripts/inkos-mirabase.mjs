@@ -15,8 +15,9 @@
 //   staging folder, deletes there what InkOS deleted, syncs that copy to a new branch of the book Space with the
 //   mirabase CLI, and merges it with the message when --merge is given (in batches when over 1000 files). The book
 //   folder is only read. /.inkos-mirror.json in the Space records what the mirror last wrote; a file someone changed
-//   or deleted in the Space since then is held back, so that change stays on main, unless --adopt names it. A run that
-//   has nothing to merge, or fails, abandons its branch.
+//   or deleted in the Space since then is held back, so that change stays on main, unless --adopt names it. A path that
+//   is a link in the Space, or lies under one, is held back too: the mirror never reads, writes or deletes through a
+//   link. A run that has nothing to merge, or fails, abandons its branch.
 //
 // Reads MIRABASE_API_KEY (required) and MIRABASE_API_URL (default https://api.mirabase.io) from the environment; the
 // CLI reads the same two. The address must be https, or plain http on a host that stays private. Never prints the key.
@@ -25,7 +26,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -269,9 +270,36 @@ function sync(cli, stage, space, env) {
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
+/**
+ * The first part of a path in the staging folder that is a link, such as `/story`, or undefined when there is none.
+ * The first sync recreates the Space's links as they are, and anyone who can write the Space can point one anywhere on
+ * this machine, so the mirror never reads, writes or deletes through one. Every part is checked from the staging
+ * folder down; nothing changes the folder between this check and the mirror's use of the path.
+ */
+async function linkOnPath(stage, rel) {
+  const parts = rel.split("/");
+  for (let i = 1; i <= parts.length; i += 1) {
+    let info;
+    try {
+      info = await lstat(join(stage, ...parts.slice(0, i)));
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+      throw error;
+    }
+    if (info.isSymbolicLink()) return `/${parts.slice(0, i).join("/")}`;
+  }
+  return undefined;
+}
+
+const NO_LINKS = "the mirror does not follow links";
+
 /** The mirror's record as it is on main; empty when there is none or it is not the record's shape. Anyone who can
- * write the Space can write it, so only entries for paths the mirror itself writes are kept. */
+ * write the Space can write it, so only entries for paths the mirror itself writes are kept, and a record that is a
+ * link stops the mirror: it is neither read nor written. */
 async function readRecord(stage) {
+  if ((await linkOnPath(stage, RECORD)) !== undefined) {
+    throw new Error(`/${RECORD} in the Space is a link, not the mirror's record, and ${NO_LINKS}: ask the Space's owner to delete it, then run the mirror again`);
+  }
   let files;
   try {
     files = JSON.parse(await readFile(join(stage, RECORD), "utf8")).files;
@@ -302,6 +330,11 @@ async function applyBook(stage, book, record, adopt) {
   for (const rel of rels) {
     const key = `/${rel}`;
     const source = book.get(rel);
+    const link = await linkOnPath(stage, rel);
+    if (link !== undefined) {
+      heldBack.push(`${key} (${link === key ? "a link" : `${link} is a link`} in the Space; ${NO_LINKS})`);
+      continue;
+    }
     const target = join(stage, rel);
     const current = existsSync(target) ? await readFile(target) : undefined;
     if (source !== undefined && current?.equals(source)) {
@@ -393,9 +426,12 @@ async function mirror(args) {
       }
     }
     if (heldBack.length === 0) return 0;
-    console.log(`held back ${heldBack.length} files that someone changed or deleted in ${args.space} since the mirror last wrote them; their state stays on main and the book folder is untouched:`);
+    console.log(`held back ${heldBack.length} files; what ${args.space} has there stays on main, and the book folder is untouched:`);
     for (const path of heldBack) console.log(`  ${path}`);
-    console.log("to let InkOS's version win for one of them, once the user says so, run the mirror again with --adopt <path> (repeatable)");
+    console.log("for a file changed or deleted in the Space, to let InkOS's version win once the user says so, run the mirror again with --adopt <path> (repeatable)");
+    if (heldBack.some((path) => path.includes(NO_LINKS))) {
+      console.log("a link in the Space is never followed: once the Space's owner replaces it with a file or folder, the next mirror handles that path again");
+    }
     return 3;
   } catch (error) {
     if (error.keepBranch) keepBranch = true;

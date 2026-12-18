@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -40,16 +40,24 @@ const skill = loadSkills().find((item) => item.name === "inkos-with-mirabase");
 // --- the stand-in CLI and API ---------------------------------------------------------------------------------------
 
 const FAKE_CLI = `#!/usr/bin/env node
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 const remote = process.env.FAKE_REMOTE;
 const state = process.env.MIRABASE_STATE_DIR;
 const [cmd, ...rest] = process.argv.slice(2);
 appendFileSync(join(remote, "calls.jsonl"), JSON.stringify({ cmd, args: rest, state }) + "\\n");
+// A link is kept as a link, never followed, as the real CLI recreates the Space's links (os.Symlink).
+const link = (p) => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
+const exists = (p) => link(p) || existsSync(p);
 const files = (dir, base = dir) => !existsSync(dir) ? [] : readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
   e.name === ".mirabase" ? [] : e.isDirectory() ? files(join(dir, e.name), base) : [relative(base, join(dir, e.name))]);
-const same = (a, b) => existsSync(a) && existsSync(b) && readFileSync(a).equals(readFileSync(b));
-const put = (from, to) => { mkdirSync(dirname(to), { recursive: true }); copyFileSync(from, to); };
+const same = (a, b) => link(a) || link(b) ? link(a) && link(b) && readlinkSync(a) === readlinkSync(b) : existsSync(a) && existsSync(b) && readFileSync(a).equals(readFileSync(b));
+const put = (from, to) => {
+  mkdirSync(dirname(to), { recursive: true });
+  if (link(to)) unlinkSync(to);
+  if (link(from)) symlinkSync(readlinkSync(from), to);
+  else copyFileSync(from, to);
+};
 const flag = (name) => rest[rest.indexOf(name) + 1];
 const states = () => existsSync(join(remote, "states.json")) ? JSON.parse(readFileSync(join(remote, "states.json"), "utf8")) : {};
 const setState = (branch, value) => writeFileSync(join(remote, "states.json"), JSON.stringify({ ...states(), [branch]: value }));
@@ -73,8 +81,8 @@ if (cmd === "sync") {
   if (info.synced && process.env.FAKE_SYNC_FAIL) { console.error("mirabase: upload failed: 500 internal"); process.exit(1); }
   const b = join(remote, "branches", info.branch);
   let down = 0, up = 0, deleted = 0;
-  for (const f of info.known) if (!existsSync(join(dir, f)) && existsSync(join(b, f))) { unlinkSync(join(b, f)); deleted++; }
-  for (const f of files(b)) if (!existsSync(join(dir, f))) { put(join(b, f), join(dir, f)); down++; }
+  for (const f of info.known) if (!exists(join(dir, f)) && exists(join(b, f))) { unlinkSync(join(b, f)); deleted++; }
+  for (const f of files(b)) if (!exists(join(dir, f))) { put(join(b, f), join(dir, f)); down++; }
   mkdirSync(join(dir, ".mirabase/memory"), { recursive: true });
   writeFileSync(join(dir, ".mirabase/memory/MEMORY.md"), "read-only view");
   for (const f of files(dir)) if (!same(join(dir, f), join(b, f))) { put(join(dir, f), join(b, f)); up++; }
@@ -111,7 +119,7 @@ if (cmd === "branch" && rest[0] === "merge") {
   if (paths.length > 0) changed = changed.filter((f) => paths.includes("/" + f));
   const items = [];
   for (const f of changed) {
-    if (existsSync(join(b, f))) { items.push({ path: "/" + f, op: existsSync(join(main, f)) ? "update" : "create" }); put(join(b, f), join(main, f)); }
+    if (exists(join(b, f))) { items.push({ path: "/" + f, op: exists(join(main, f)) ? "update" : "create" }); put(join(b, f), join(main, f)); }
     else { items.push({ path: "/" + f, op: "delete" }); unlinkSync(join(main, f)); }
   }
   const after = paths.length > 0 ? "active" : "merged";
@@ -436,6 +444,94 @@ test("the record in the Space cannot point the mirror at files outside the book"
   assert.equal(result.code, 0, result.stderr + result.stdout);
   assert.equal(readFileSync(join(temp, "victim.txt"), "utf8"), "keep me");
   assert.match(result.stdout, /nothing to mirror/, "the forged entry is ignored");
+});
+
+/** Someone who can write the Space makes a path of main a link to a path on the author's machine. */
+function linkInSpace(path, target) {
+  const at = join(remote, "main", path);
+  rmSync(at, { recursive: true, force: true });
+  mkdirSync(dirname(at), { recursive: true });
+  symlinkSync(target, at);
+}
+
+/** A folder outside the book and the Space, with files whose digests a forged record can name. */
+function outside(files) {
+  const dir = mkdtempSync(join(tmpdir(), "inkos-outside-"));
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+  return dir;
+}
+
+test("a /story that is a link in the Space is not followed: nothing behind it is read, written or deleted", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge"])).code, 0);
+  // Behind the link: a copy of a file the book has (read), one the record says the mirror wrote (written over), and
+  // one InkOS no longer has (deleted). InkOS also writes a file the record does not know yet (written into the link).
+  const target = outside({ "author_intent.md": "# 作者意图\n写一部关于誓约的长篇。\n", "current_focus.md": "someone else's file", "other.md": "keep me" });
+  linkInSpace("story", target);
+  const forged = JSON.parse(main(RECORD));
+  forged.files["/story/current_focus.md"] = sha("someone else's file");
+  forged.files["/story/other.md"] = sha("keep me");
+  changeInSpace(RECORD, JSON.stringify(forged));
+  writeFileSync(join(project.book, "story/new_thread.md"), "# 新线索\n");
+  const before = tree(target);
+
+  const result = await mirror(project, ["--merge"]);
+  assert.equal(result.code, 3, result.stderr + result.stdout);
+  assert.deepEqual(tree(target), before, "nothing behind the link is changed, added or deleted");
+  for (const path of ["/story/author_intent.md", "/story/current_focus.md", "/story/other.md", "/story/new_thread.md"]) {
+    assert.match(result.stdout, new RegExp(`${path.replaceAll("/", "\\/")} \\(/story is a link in the Space`), path);
+  }
+  assert.equal(readlinkSync(join(remote, "main", "story")), target, "the link stays a link on main");
+  assert.equal(record()["/story/author_intent.md"], sha("# 作者意图\n写一部关于誓约的长篇。\n"), "the record keeps its entry as it was");
+  assert.equal(record()["/story/new_thread.md"], undefined, "nothing read through the link reaches the record");
+});
+
+test("a single file that is a link in the Space is not followed: not read, written over or deleted", async () => {
+  makeRemote();
+  const project = makeProject();
+  writeFileSync(join(project.book, "chapters/0002_北境.md"), "# 第二章 北境\n");
+  assert.equal((await mirror(project, ["--merge"])).code, 0);
+  const target = outside({ "written.md": "someone else's file", "read.md": "# 第一章 开端\n雪落北国。\n", "deleted.md": "keep me too" });
+  // Written over: InkOS changed the role file, and the record says the mirror wrote what the link points at.
+  linkInSpace(ROLE, join(target, "written.md"));
+  writeFileSync(join(project.book, ROLE), "# 林照\n左手完好，佩剑。\n");
+  // Read: the link points at a copy of InkOS's chapter, which must not be taken into the record.
+  linkInSpace("chapters/0001_开端.md", join(target, "read.md"));
+  // Deleted: InkOS deleted chapter 2, and the record says the mirror wrote what the link points at.
+  linkInSpace("chapters/0002_北境.md", join(target, "deleted.md"));
+  renameSync(join(project.book, "chapters/0002_北境.md"), join(project.book, "chapters/.trash/0002_北境.md"));
+  const forged = JSON.parse(main(RECORD));
+  forged.files[`/${ROLE}`] = sha("someone else's file");
+  delete forged.files["/chapters/0001_开端.md"];
+  forged.files["/chapters/0002_北境.md"] = sha("keep me too");
+  changeInSpace(RECORD, JSON.stringify(forged));
+  const before = tree(target);
+
+  const result = await mirror(project, ["--merge"]);
+  assert.equal(result.code, 3, result.stderr + result.stdout);
+  assert.deepEqual(tree(target), before);
+  for (const path of [`/${ROLE}`, "/chapters/0001_开端.md", "/chapters/0002_北境.md"]) {
+    assert.ok(result.stdout.includes(`${path} (a link in the Space`), `${path} is held back\n${result.stdout}`);
+    assert.ok(readlinkSync(join(remote, "main", path.slice(1))), `${path} stays a link on main`);
+  }
+  assert.equal(record()["/chapters/0001_开端.md"], undefined, "a file read through a link is not taken into the record");
+});
+
+test("a record that is a link in the Space is neither read nor written: the mirror stops and closes its branch", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge"])).code, 0);
+  const target = outside({ "record.json": JSON.stringify({ files: {} }) });
+  linkInSpace(RECORD, join(target, "record.json"));
+  writeFileSync(join(project.book, "story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
+  const before = tree(target);
+  const result = await mirror(project, ["--merge"]);
+  assert.equal(result.code, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /\/\.inkos-mirror\.json .*is a link/);
+  assert.deepEqual(tree(target), before);
+  assert.equal(merges().length, 1, "nothing more is merged");
+  assert.ok(Object.entries(branchStates()).every(([branch, state]) => branch === "br_0" || state === "abandoned"));
 });
 
 test("a mirror run leaves no branch open unless it waits for the user's review", async () => {
