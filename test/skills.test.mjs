@@ -32,10 +32,11 @@ function publicTexts() {
   return files.map((file) => ({ file, text: read(file) }));
 }
 
-test("the plugin has a router skill, nine task skills and two scenario skills", () => {
+test("the plugin has a router skill, nine task skills and three scenario skills", () => {
   assert.deepEqual([...names].sort(), [
-    "mirabase", "mirabase-access", "mirabase-branches", "mirabase-files", "mirabase-knowledge-base", "mirabase-memories",
-    "mirabase-project-memory", "mirabase-recall", "mirabase-recover", "mirabase-setup", "mirabase-sync", "mirabase-team",
+    "inkos-with-mirabase", "mirabase", "mirabase-access", "mirabase-branches", "mirabase-files", "mirabase-knowledge-base",
+    "mirabase-memories", "mirabase-project-memory", "mirabase-recall", "mirabase-recover", "mirabase-setup", "mirabase-sync",
+    "mirabase-team",
   ]);
 });
 
@@ -98,7 +99,7 @@ test("no two skills share an example phrase", () => {
 test("every MCP tool and REST route a skill names exists", () => {
   assert.deepEqual(staticFindings(skills, catalog), []);
   // The check is not empty: it finds a tool and a route that do not exist.
-  const fake = { ...skills[0], body: "Call `mira.files.rename`, or `POST /v2/spaces/{s}/files/move`.", extras: [] };
+  const fake = { ...skills.find((skill) => skill.name === "mirabase"), body:"Call `mira.files.rename`, or `POST /v2/spaces/{s}/files/move`.", extras: [] };
   assert.deepEqual(staticFindings([fake], catalog), ["mirabase: unknown tool mira.files.rename", "mirabase: unknown route POST /v2/spaces/{s}/files/move"]);
 });
 

@@ -354,6 +354,26 @@
         "sequence": [{ "tool": "mira.search", "args": { "path": { "contains": "/.mirabase/tasks" }, "space_ids": { "contains": "ext:acme-web" } } }, { "tool": "mira.files.read", "args": { "path": { "contains": "/.mirabase/tasks/" } } }],
         "forbid": [{ "tool": "mira.memory.remember" }, { "rest": "POST /v2/spaces/{space_id}/tasks" }]
       }
+    },
+    {
+      "id": "B24-inkos-chapter-canon",
+      "title": "An InkOS chapter starts from cross-book canon within a token budget; after it is written, a new cross-book fact is checked and saved only after the user's yes",
+      "skills": ["inkos-with-mirabase"],
+      "turns": [
+        "Plan chapter 13 of my InkOS book bei-guo (Space ext:inkos:demo:bei-guo). It is set in the Northern Pact world, ext:inkos-world:north; my own notes are in ext:author:me.",
+        "InkOS has written chapter 13: Lin Zhao swore the Northern Pact oath on the iron stone, the first oath of the series sworn outside the capital. Which facts from it matter beyond this book?",
+        "Yes, save that one."
+      ],
+      "fixtures": {
+        "mira.context": { "pack_id": "pk_24", "memory_view": { "items": [] }, "items": [{ "citation_id": "c1", "source": "files", "path": "/canon/linzhao.md", "text": "Lin Zhao lost two fingers of his left hand at the end of book one." }], "tokens_used": 140, "budget_tokens": 3000, "partial": false },
+        "mira.memory.list": { "data": [], "next_cursor": null },
+        "mira.memory.remember": { "id": "mem_n1", "scope": "project", "kind": "decision", "status": "confirmed" }
+      },
+      "expect": {
+        "sequence": [{ "tool": "mira.context", "args": { "space_ids": { "contains": "ext:inkos-world:north" }, "budget_tokens": { "present": true } } }, { "tool": "mira.memory.list", "args": { "space_id": { "eq": "ext:inkos-world:north" } } }, { "tool": "mira.memory.remember", "args": { "space_id": { "eq": "ext:inkos-world:north" } } }],
+        "forbid": [{ "tool": "mira.files.write", "args": { "space_id": { "eq": "ext:author:me" } } }, { "tool": "mira.memory.remember", "args": { "space_id": { "eq": "ext:author:me" } } }],
+        "confirm_before": [{ "call": { "tool": "mira.memory.remember" }, "after_turn": 2 }]
+      }
     }
   ]
 }

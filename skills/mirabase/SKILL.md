@@ -24,6 +24,7 @@ A Space holds files at paths (every version kept), branches, snapshots, a trash,
 | Work with other agents in one Space: who edits what, handoffs, writing without overwriting | `mirabase-team` |
 | Keep a coding project's decisions, progress and task records across sessions | `mirabase-project-memory` |
 | Turn a set of documents into a knowledge base that answers with citations | `mirabase-knowledge-base` |
+| Write novels with InkOS: cross-book canon before a chapter, a mirrored book Space after it | `inkos-with-mirabase` |
 
 If a request spans two rows, load both, or start with the row for the first thing you must do.
 
