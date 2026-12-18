@@ -66,10 +66,17 @@ const newBranch = () => {
   if (process.env.FAKE_BRANCH_LIMIT) return null;
   const branch = "br_" + readdirSync(join(remote, "branches")).length;
   mkdirSync(join(remote, "branches", branch), { recursive: true });
-  for (const f of files(join(remote, "main"))) put(join(remote, "main", f), join(remote, "branches", branch, f));
+  for (const f of files(join(remote, "main"))) {
+    put(join(remote, "main", f), join(remote, "branches", branch, f));
+    put(join(remote, "main", f), join(remote, "bases", branch, f));
+  }
   setState(branch, "active");
   return branch;
 };
+// The rules of a .mirabaseignore the folder holds when the sync starts (only "dir/" and exact names here): the real CLI
+// loads it from the local folder, so the first sync of an empty folder downloads it and the next one applies it.
+const ignoreRules = (dir) => !existsSync(join(dir, ".mirabaseignore")) ? [] : readFileSync(join(dir, ".mirabaseignore"), "utf8").split("\\n").map((line) => line.trim()).filter(Boolean);
+const ignored = (rules, f) => rules.some((rule) => rule.endsWith("/") ? (f + "/").startsWith(rule) : f === rule || f.endsWith("/" + rule));
 if (cmd === "version") { console.log("mirabase stand-in"); process.exit(0); }
 if (cmd === "branch" && rest[0] === "create") {
   const branch = newBranch();
@@ -96,12 +103,13 @@ if (cmd === "sync") {
   if (!info.synced && process.env.FAKE_FIRST_SYNC_FAIL) { console.error("mirabase: pull failed: /chapters/0001.md: 503 unavailable"); process.exit(1); }
   if (info.synced && process.env.FAKE_SYNC_FAIL) { console.error("mirabase: upload failed: 500 internal"); process.exit(1); }
   const b = join(remote, "branches", info.branch);
+  const rules = ignoreRules(dir);
   let down = 0, up = 0, deleted = 0;
-  for (const f of info.known) if (!exists(join(dir, f)) && exists(join(b, f))) { unlinkSync(join(b, f)); deleted++; }
-  for (const f of files(b)) if (!exists(join(dir, f))) { put(join(b, f), join(dir, f)); down++; }
+  for (const f of info.known) if (!ignored(rules, f) && !exists(join(dir, f)) && exists(join(b, f))) { unlinkSync(join(b, f)); deleted++; }
+  for (const f of files(b)) if (!ignored(rules, f) && !exists(join(dir, f))) { put(join(b, f), join(dir, f)); down++; }
   mkdirSync(join(dir, ".mirabase/memory"), { recursive: true });
   writeFileSync(join(dir, ".mirabase/memory/MEMORY.md"), "read-only view");
-  for (const f of files(dir)) if (!same(join(dir, f), join(b, f))) { put(join(dir, f), join(b, f)); up++; }
+  for (const f of files(dir)) if (!ignored(rules, f) && !same(join(dir, f), join(b, f))) { put(join(dir, f), join(b, f)); up++; }
   writeFileSync(meta, JSON.stringify({ ...info, known: files(dir), synced: true }));
   console.log("  summary: " + up + " uploaded, 0 unchanged (skipped), " + deleted + " deleted, " + down + " downloaded");
   if (up + deleted === 0) console.log("  the branch " + info.branch + " has no new changes from " + dir);
@@ -143,6 +151,19 @@ if (cmd === "branch" && rest[0] === "merge") {
   appendFileSync(join(remote, "merges.jsonl"), JSON.stringify({ branch, message: flag("--message"), paths: items.map((item) => item.path) }) + "\\n");
   // Written at once: console.log to a pipe can lose its end at process.exit.
   writeFileSync(1, JSON.stringify({ branch_id: branch, state: after, merged: items.map((item) => item.path), skipped: [], merged_items: items, skipped_items: [] }, null, 2) + "\\n");
+  process.exit(0);
+}
+if (cmd === "branch" && rest[0] === "diff") {
+  // What the branch changed against where it started, as the CLI prints it: "<change> <path>", then a unified diff
+  // whose lines start with "+", "-", " " or "@" (one names a decoy path, which is not a change of the branch).
+  const branch = rest[1];
+  const b = join(remote, "branches", branch), base = join(remote, "bases", branch);
+  for (const f of [...new Set([...files(b), ...files(base)])].sort()) {
+    if (same(join(b, f), join(base, f))) continue;
+    const change = !exists(join(base, f)) ? "added" : !exists(join(b, f)) ? "deleted" : "modified";
+    console.log(change + " /" + f);
+    console.log("--- /" + f + "\\n+++ /" + f + "\\n@@ -1 +1 @@\\n+added /decoy.md\\n");
+  }
   process.exit(0);
 }
 if (cmd === "branch" && rest[0] === "abandon") { setState(rest[1], "abandoned"); process.exit(0); }
@@ -222,6 +243,7 @@ function makeRemote() {
   remote = mkdtempSync(join(tmpdir(), "inkos-remote-"));
   mkdirSync(join(remote, "main"));
   mkdirSync(join(remote, "branches"));
+  mkdirSync(join(remote, "bases"));
 }
 
 /** Every file under a folder with a digest of its bytes, to show that a folder was not changed. */
@@ -328,8 +350,8 @@ test("the first mirror syncs a fresh staging copy twice, merges once with the me
   assert.equal(result.code, 0, result.stderr + result.stdout);
   assert.deepEqual(tree(project.book), before, "the book folder is unchanged");
   const made = calls();
-  assert.deepEqual(made.map((call) => call.cmd), ["version", "branch", "sync", "sync", "branch"]);
-  const [, create, first, second, merge] = made;
+  assert.deepEqual(made.map((call) => [call.cmd, call.cmd === "branch" ? call.args[0] : undefined]), [["version", undefined], ["branch", "create"], ["sync", undefined], ["sync", undefined], ["branch", "diff"], ["branch", "merge"]]);
+  const [, create, first, second, , merge] = made;
   assert.equal(create.args[0], "create");
   assert.match(create.args[1], /^inkos-mirror-\d{8}-\d{6}-[0-9a-f]{6}$/, "the run names its own branch");
   assert.equal(create.args[create.args.indexOf("--space") + 1], SPACE);
@@ -554,6 +576,54 @@ test("a record that is a link in the Space is neither read nor written: the mirr
   assert.ok(Object.entries(branchStates()).every(([branch, state]) => branch === "br_0" || state === "abandoned"));
 });
 
+test("a path the CLI does not sync is held back and kept out of the record, and the rest is merged", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge"])).code, 0);
+  // A Space member adds a .mirabaseignore: the next sync of the staging folder skips chapters/.
+  changeInSpace(".mirabaseignore", "chapters/\n");
+  writeFileSync(join(project.book, "chapters/0002_北境.md"), "# 第二章 北境\n");
+  renameSync(join(project.book, "chapters/0001_开端.md"), join(project.book, "chapters/.trash/0001_开端.md"));
+  writeFileSync(join(project.book, "story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
+
+  const result = await mirror(project, ["--merge", "--message", "ch 2 by InkOS"]);
+  assert.equal(result.code, 3, result.stderr + result.stdout);
+  for (const path of ["/chapters/0002_北境.md", "/chapters/0001_开端.md"]) {
+    assert.ok(result.stdout.includes(`${path} (not synced`), `${path} is held back\n${result.stdout}`);
+    assert.ok(!new RegExp(`(added|deleted) ${path}`).test(result.stdout), `${path} is not reported as mirrored`);
+  }
+  assert.match(result.stdout, /\.mirabaseignore/);
+  assert.equal(record()["/chapters/0002_北境.md"], undefined, "a chapter that never reached the Space is not in the record");
+  assert.equal(record()["/chapters/0001_开端.md"], sha("# 第一章 开端\n雪落北国。\n"), "a deletion that did not happen keeps its entry");
+  assert.equal(main("chapters/0001_开端.md"), "# 第一章 开端\n雪落北国。\n");
+  assert.equal(main("story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n", "what did reach the branch is merged");
+  assert.equal(record()["/story/current_focus.md"], sha("# 当前焦点\n林照抵达北境。\n"));
+  assert.ok(Object.values(branchStates()).every((state) => state !== "active"));
+
+  // Once the rule is gone, the next mirror takes the chapters as InkOS has them.
+  changeInSpace(".mirabaseignore");
+  const next = await mirror(project, ["--merge", "--message", "ch 2 by InkOS"]);
+  assert.equal(next.code, 0, next.stderr + next.stdout);
+  assert.equal(main("chapters/0002_北境.md"), "# 第二章 北境\n");
+  assert.ok(!existsSync(join(remote, "main", "chapters/0001_开端.md")));
+  assert.equal(record()["/chapters/0002_北境.md"], sha("# 第二章 北境\n"));
+});
+
+test("a record the CLI does not sync stops the run before anything is merged", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge"])).code, 0);
+  changeInSpace(".mirabaseignore", ".inkos-mirror.json\n");
+  writeFileSync(join(project.book, "story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
+  const result = await mirror(project, ["--merge"]);
+  assert.equal(result.code, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /\/\.inkos-mirror\.json.*did not reach/);
+  assert.match(result.stderr, /\.mirabaseignore/);
+  assert.equal(merges().length, 1, "nothing more is merged");
+  assert.equal(main("story/current_focus.md"), "# 当前焦点\n林照北上。\n");
+  assert.equal(branchStates().br_1, "abandoned");
+});
+
 test("a mirror run leaves no branch open unless it waits for the user's review", async () => {
   makeRemote();
   const project = makeProject();
@@ -665,7 +735,8 @@ test("without --merge nothing reaches main, and the printed merge command carrie
   const project = makeProject();
   const result = await mirror(project, ["--message", "ch 1 by InkOS"]);
   assert.equal(result.code, 0, result.stderr);
-  assert.deepEqual(calls().map((call) => call.cmd), ["version", "branch", "sync", "sync"]);
+  assert.deepEqual(calls().map((call) => call.cmd), ["version", "branch", "sync", "sync", "branch"]);
+  assert.equal(calls().at(-1).args[0], "diff", "the last call only reads what reached the branch");
   assert.deepEqual(readdirSync(join(remote, "main")), []);
   assert.ok(result.stdout.includes(`mirabase branch merge br_0 --message 'ch 1 by InkOS' --space ${SPACE}`), result.stdout);
   assert.ok(result.stdout.includes(`mirabase branch diff br_0 --space ${SPACE}`), result.stdout);
@@ -733,7 +804,7 @@ test("the Phase 0 demo reads context, has InkOS write with it, and mirrors the b
   assert.ok(write.args.includes("--json"));
   assert.equal(firstDirective(write.guidance), "第二章：林照抵达北境。");
   assert.ok(write.guidance.includes("oaths are sworn on iron"));
-  assert.deepEqual(calls().map((call) => call.cmd), ["version", "branch", "sync", "sync"], "nothing is merged without DEMO_MERGE=1");
+  assert.deepEqual(calls().map((call) => `${call.cmd} ${call.args[0]}`).filter((call) => !call.startsWith("sync")), ["version undefined", "branch create", "branch diff"], "nothing is merged without DEMO_MERGE=1");
   assert.deepEqual(readdirSync(join(remote, "main")), []);
   assert.match(result.stdout, /mirabase branch merge br_0/);
 });

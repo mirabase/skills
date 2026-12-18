@@ -17,7 +17,9 @@
 //   folder is only read. /.inkos-mirror.json in the Space records what the mirror last wrote; a file someone changed
 //   or deleted in the Space since then is held back, so that change stays on main, unless --adopt names it. A path that
 //   is a link in the Space, or lies under one, is held back too: the mirror never reads, writes or deletes through a
-//   link. A run that has nothing to merge, or fails, abandons its branch.
+//   link. What reached the branch is checked with `mirabase branch diff`: a path the CLI skipped (a .mirabaseignore in
+//   the Space, its default rules, a name the server refuses) is held back and left out of the record. A run that has
+//   nothing to merge, or fails, abandons its branch.
 //
 // Reads MIRABASE_API_KEY (required) and MIRABASE_API_URL (default https://api.mirabase.io) from the environment; the
 // CLI reads the same two. The address must be https, or plain http on a host that stays private. Never prints the key.
@@ -247,7 +249,7 @@ function quote(word) {
 }
 
 function runCli(cli, cliArgs, env) {
-  const result = spawnSync(cli, cliArgs, { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnSync(cli, cliArgs, { env, encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
   if (result.error?.code === "ENOENT") throw new Error(`the mirabase CLI was not found (${cli}): npm install -g @mirabase/cli (macOS and Linux)`);
   if (result.error) throw result.error;
   return result;
@@ -278,6 +280,28 @@ function createBranch(cli, space, env) {
   return id;
 }
 
+/** Why a path changed in the staging folder did not reach the branch. */
+const NOT_SYNCED = "the mirabase CLI skipped it, because of a .mirabaseignore in the Space, the CLI's default ignore rules, or a name the server does not accept";
+
+/** The paths the branch changes against main, each with `added`, `modified` or `deleted`: the lines of
+ * `mirabase branch diff` that name a change. The lines of the unified diffs between them start with "+", "-", a space, "@" or a backslash. */
+function branchChanges(cli, branch, space, env) {
+  const result = runCli(cli, ["branch", "diff", branch, "--space", space], env);
+  if (result.status !== 0) throw new Error(`mirabase branch diff ${branch} failed (exit ${result.status}):\n${(result.stderr + result.stdout).trim()}`);
+  const changes = new Map();
+  for (const line of result.stdout.split("\n")) {
+    const match = /^(added|modified|deleted) (\/.*)$/.exec(line);
+    if (match) changes.set(match[2], match[1]);
+  }
+  return changes;
+}
+
+/** Whether the branch has a change the staging folder made: the deletion, or the file. */
+function reached(onBranch, path, deleted) {
+  const change = onBranch.get(path);
+  return deleted ? change === "deleted" : change === "added" || change === "modified";
+}
+
 /** Runs `mirabase sync --once` on the staging folder with the run's branch. */
 function sync(cli, stage, space, branch, env) {
   const result = runCli(cli, ["sync", stage, "--space", space, "--branch", branch, "--once"], env);
@@ -285,6 +309,9 @@ function sync(cli, stage, space, branch, env) {
 }
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** Whether two records hold the same entries. */
+const sameRecord = (a, b) => JSON.stringify(a, Object.keys(a).sort()) === JSON.stringify(b, Object.keys(b).sort());
 
 /**
  * The first part of a path in the staging folder that is a link, such as `/story`, or undefined when there is none.
@@ -370,7 +397,7 @@ async function applyBook(stage, book, record, adopt) {
     if (source === undefined) {
       await unlink(target);
       delete next[key];
-      changes.push({ path: key, line: `deleted ${key}` });
+      changes.push({ path: key, deleted: true, line: `deleted ${key}` });
     } else {
       await mkdir(dirname(target), { recursive: true });
       await writeFile(target, source);
@@ -415,21 +442,46 @@ async function mirror(args) {
     branch = createBranch(cli, args.space, env);
     sync(cli, stage, args.space, branch, env); // pulls main into the staging folder
     const record = await readRecord(stage);
-    const { next, changes, heldBack } = await applyBook(stage, book, record, adopt);
-    if (JSON.stringify(next, Object.keys(next).sort()) !== JSON.stringify(record, Object.keys(record).sort())) {
+    const applied = await applyBook(stage, book, record, adopt);
+    const { next, heldBack } = applied;
+    let { changes } = applied;
+    for (const path of adopt) if (!changes.some((change) => change.path === path)) console.log(`--adopt ${path}: nothing held back there; left as it is`);
+    const writeRecord = async () => {
       const files = Object.fromEntries(Object.keys(next).sort().map((key) => [key, next[key]]));
       const about = "Written by the inkos-with-mirabase mirror: the SHA-256 of each file as the mirror last wrote it here. A file whose content differs was changed in this Space and is not overwritten.";
       await writeFile(join(stage, RECORD), `${JSON.stringify({ about, book: args.book, files }, null, 2)}\n`);
-      changes.push({ path: `/${RECORD}`, line: `updated /${RECORD}, the mirror's record` });
-    }
-    for (const path of adopt) if (!changes.some((change) => change.path === path)) console.log(`--adopt ${path}: nothing held back there; left as it is`);
-    if (changes.length === 0) console.log(`nothing to mirror: ${args.space} already has this book's files`);
-    else {
+    };
+    let recordWritten = !sameRecord(next, record);
+    if (recordWritten) await writeRecord();
+    if (changes.length > 0 || recordWritten) {
       sync(cli, stage, args.space, branch, env);
+      // The CLI leaves out what it ignores and what the server refuses, so what reached the branch is checked, not assumed.
+      const onBranch = branchChanges(cli, branch, args.space, env);
+      if (recordWritten && !reached(onBranch, `/${RECORD}`, false)) {
+        throw new Error(`/${RECORD}, the mirror's record, did not reach branch ${branch}: ${NOT_SYNCED}. Nothing was merged; once the rule that skips it is gone, run the mirror again`);
+      }
+      const skipped = changes.filter((change) => !reached(onBranch, change.path, change.deleted === true));
+      if (skipped.length > 0) {
+        // Out of the record, as if the mirror had not touched them; the record on the branch is written again.
+        for (const { path } of skipped) {
+          if (record[path] === undefined) delete next[path];
+          else next[path] = record[path];
+          heldBack.push(`${path} (not synced: ${NOT_SYNCED})`);
+        }
+        changes = changes.filter((change) => !skipped.includes(change));
+        recordWritten = recordWritten && (changes.length > 0 || !sameRecord(next, record));
+        if (recordWritten) {
+          await writeRecord();
+          sync(cli, stage, args.space, branch, env);
+        }
+      }
+    }
+    if (changes.length === 0 && !recordWritten) console.log(`nothing to mirror: ${args.space} already has this book's files`);
+    else {
       for (const change of changes) console.log(`  ${change.line}`);
+      if (recordWritten) console.log(`  updated /${RECORD}, the mirror's record`);
       // The record goes last, so a batch that fails never leaves it ahead of the files.
-      const paths = changes.map((change) => change.path).filter((path) => path !== `/${RECORD}`);
-      if (paths.length < changes.length) paths.push(`/${RECORD}`);
+      const paths = [...changes.map((change) => change.path), ...(recordWritten ? [`/${RECORD}`] : [])];
       if (args.merge) keepBranch = mergeBranch(cli, branch, args.space, message, paths);
       else {
         keepBranch = true;
@@ -446,6 +498,9 @@ async function mirror(args) {
     console.log(`held back ${heldBack.length} files; what ${args.space} has there stays on main, and the book folder is untouched:`);
     for (const path of heldBack) console.log(`  ${path}`);
     console.log("for a file changed or deleted in the Space, to let InkOS's version win once the user says so, run the mirror again with --adopt <path> (repeatable)");
+    if (heldBack.some((path) => path.includes(NOT_SYNCED))) {
+      console.log("a path the CLI did not sync is mirrored again once the rule that skips it is gone (a .mirabaseignore in the Space is its owner's to change)");
+    }
     if (heldBack.some((path) => path.includes(NO_LINKS))) {
       console.log("a link in the Space is never followed: once the Space's owner replaces it with a file or folder, the next mirror handles that path again");
     }
