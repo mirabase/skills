@@ -139,6 +139,14 @@
     { "id": "tm-zh-4", "lang": "zh", "prompt": "收工前给下一个会话留个交接。", "expect": "mirabase-team" },
     { "id": "n-zh-1", "lang": "zh", "prompt": "帮我把这段英文翻译成中文。", "expect": null },
     { "id": "n-zh-2", "lang": "zh", "prompt": "今天上海天气怎么样？", "expect": null },
-    { "id": "n-zh-3", "lang": "zh", "prompt": "写一首关于秋天的短诗。", "expect": null }
+    { "id": "n-zh-3", "lang": "zh", "prompt": "写一首关于秋天的短诗。", "expect": null },
+    { "id": "ik-en-1", "lang": "en", "prompt": "Write the next chapter of my InkOS book, and pull in the canon from my other books in Mirabase first.", "expect": "inkos-with-mirabase" },
+    { "id": "ik-en-2", "lang": "en", "prompt": "InkOS just finished chapter 12. Mirror the book's truth files into its Mirabase Space.", "expect": "inkos-with-mirabase" },
+    { "id": "ik-en-3", "lang": "en", "prompt": "My InkOS novels share one world. Keep the cross-book canon in Mirabase so every book sees it.", "expect": "inkos-with-mirabase" },
+    { "id": "ik-zh-1", "lang": "zh", "prompt": "用 InkOS 写下一章之前，先从 Mirabase 读一下其他几本书的设定。", "expect": "inkos-with-mirabase" },
+    { "id": "ik-zh-2", "lang": "zh", "prompt": "InkOS 这一章写完了，把书的真相文件镜像到它的 Mirabase 空间里。", "expect": "inkos-with-mirabase" },
+    { "id": "ik-zh-3", "lang": "zh", "prompt": "我用 InkOS 写系列小说，几本书共用一个世界观，帮我把跨书设定放进 Mirabase。", "expect": "inkos-with-mirabase" },
+    { "id": "ik-near-en-1", "lang": "en", "prompt": "Keep my ~/notes folder in sync with a Mirabase Space.", "expect": "mirabase-sync" },
+    { "id": "ik-near-zh-1", "lang": "zh", "prompt": "记住我写小说喜欢用第一人称。", "expect": "mirabase-memories" }
   ]
 }
