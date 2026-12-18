@@ -143,6 +143,10 @@ async function context(args) {
   if (!Number.isInteger(budget) || budget < 500 || budget > 16000) throw new UsageError("--budget must be a whole number from 500 to 16000");
   const goal = args.goal?.trim();
   if (goal !== undefined && /[\r\n]/.test(goal)) throw new UsageError("--goal must be one line");
+  // InkOS 1.8 takes the first line that starts with neither "#" nor "-" as the goal (extractFirstDirective).
+  if (goal !== undefined && /^[#-]/.test(goal)) {
+    throw new UsageError("--goal must not start with # or -: InkOS 1.8 skips such a line, so it would not take it as the chapter's goal. Give the goal as plain text");
+  }
   checkConnection();
   const request = { task: args.task, space_ids: spaces, budget_tokens: budget, render: "compact" };
   const pack = await json(await call("POST", `/v2/retrieval/context`, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }), "context");

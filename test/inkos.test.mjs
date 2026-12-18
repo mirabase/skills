@@ -869,6 +869,20 @@ test("context without a goal leaves the chapter's goal to the book's own outline
   assert.equal(requests.at(-1).body.budget_tokens, 2500);
 });
 
+test("context refuses a goal that InkOS 1.8 would skip: one starting with # or -", async () => {
+  makeRemote();
+  requests.length = 0;
+  const out = join(remote, "guidance.md");
+  for (const goal of ["# Chapter 13: Lin Zhao reaches the oath stone", "- Lin Zhao finds the oath stone broken", "  -Lin Zhao"]) {
+    const result = await run(["context", "--spaces", "ext:author:me", "--task", "t", "--goal", goal, "--out", out]);
+    assert.equal(result.code, 2, goal);
+    assert.match(result.stderr, /--goal/);
+    assert.match(result.stderr, /# or -/);
+  }
+  assert.equal(requests.length, 0);
+  assert.ok(!existsSync(out));
+});
+
 test("context refuses plain http to a public host and a budget outside 500 to 16000", async () => {
   makeRemote();
   requests.length = 0;
