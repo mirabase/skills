@@ -6,9 +6,9 @@
 // the book's own outline. The `mirabase` CLI is a stand-in here (a script that keeps "main" and branches as folders),
 // and the API is a local HTTP server.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -21,7 +21,7 @@ const PLUGIN = fileURLToPath(new URL("../", import.meta.url));
 const SCRIPT = join(PLUGIN, "skills/inkos-with-mirabase/scripts/inkos-mirabase.mjs");
 const SPACE = "ext:inkos:demo:bei-guo";
 const BOOK = "bei-guo";
-const ME = "prn_mirror";
+const RECORD = ".inkos-mirror.json";
 
 // Commands and options checked against InkOS's CLI source (packages/cli/src/commands) at the v1.8.0 tag and at main
 // (9a46f83, 2.0.0): only what both versions have.
@@ -40,7 +40,7 @@ const skill = loadSkills().find((item) => item.name === "inkos-with-mirabase");
 // --- the stand-in CLI and API ---------------------------------------------------------------------------------------
 
 const FAKE_CLI = `#!/usr/bin/env node
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 const remote = process.env.FAKE_REMOTE;
 const state = process.env.MIRABASE_STATE_DIR;
@@ -48,33 +48,42 @@ const [cmd, ...rest] = process.argv.slice(2);
 appendFileSync(join(remote, "calls.jsonl"), JSON.stringify({ cmd, args: rest, state }) + "\\n");
 const files = (dir, base = dir) => !existsSync(dir) ? [] : readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
   e.name === ".mirabase" ? [] : e.isDirectory() ? files(join(dir, e.name), base) : [relative(base, join(dir, e.name))]);
-const same = (a, b) => existsSync(b) && readFileSync(a).equals(readFileSync(b));
+const same = (a, b) => existsSync(a) && existsSync(b) && readFileSync(a).equals(readFileSync(b));
 const put = (from, to) => { mkdirSync(dirname(to), { recursive: true }); copyFileSync(from, to); };
 const flag = (name) => rest[rest.indexOf(name) + 1];
+const states = () => existsSync(join(remote, "states.json")) ? JSON.parse(readFileSync(join(remote, "states.json"), "utf8")) : {};
+const setState = (branch, value) => writeFileSync(join(remote, "states.json"), JSON.stringify({ ...states(), [branch]: value }));
 if (cmd === "version") { console.log("mirabase stand-in"); process.exit(0); }
 if (cmd === "sync") {
+  // A fresh state folder opens a new branch from main, as the real CLI does; the state remembers the branch and the
+  // files the folder had after the last sync, so a file removed locally is deleted on the branch.
   const dir = rest[0];
   const meta = join(state, "meta.json");
-  let branch;
-  if (existsSync(meta)) branch = JSON.parse(readFileSync(meta, "utf8")).branch;
+  let info;
+  if (existsSync(meta)) info = JSON.parse(readFileSync(meta, "utf8"));
   else {
-    branch = "br_" + readdirSync(join(remote, "branches")).length;
-    for (const f of files(join(remote, "main"))) put(join(remote, "main", f), join(remote, "branches", branch, f));
+    if (process.env.FAKE_BRANCH_LIMIT) { console.error("mirabase: create branch: 409 branch_limit_reached"); process.exit(1); }
+    const branch = "br_" + readdirSync(join(remote, "branches")).length;
     mkdirSync(join(remote, "branches", branch), { recursive: true });
+    for (const f of files(join(remote, "main"))) put(join(remote, "main", f), join(remote, "branches", branch, f));
+    setState(branch, "active");
     mkdirSync(state, { recursive: true });
-    writeFileSync(meta, JSON.stringify({ branch }));
+    info = { branch, known: [] };
   }
-  const b = join(remote, "branches", branch);
-  let down = 0, up = 0;
+  if (info.synced && process.env.FAKE_SYNC_FAIL) { console.error("mirabase: upload failed: 500 internal"); process.exit(1); }
+  const b = join(remote, "branches", info.branch);
+  let down = 0, up = 0, deleted = 0;
+  for (const f of info.known) if (!existsSync(join(dir, f)) && existsSync(join(b, f))) { unlinkSync(join(b, f)); deleted++; }
   for (const f of files(b)) if (!existsSync(join(dir, f))) { put(join(b, f), join(dir, f)); down++; }
   mkdirSync(join(dir, ".mirabase/memory"), { recursive: true });
   writeFileSync(join(dir, ".mirabase/memory/MEMORY.md"), "read-only view");
   for (const f of files(dir)) if (!same(join(dir, f), join(b, f))) { put(join(dir, f), join(b, f)); up++; }
-  console.log("  summary: " + up + " uploaded, 0 unchanged (skipped), 0 deleted, " + down + " downloaded");
-  if (up === 0) console.log("  the branch " + branch + " has no new changes from " + dir);
+  writeFileSync(meta, JSON.stringify({ ...info, known: files(dir), synced: true }));
+  console.log("  summary: " + up + " uploaded, 0 unchanged (skipped), " + deleted + " deleted, " + down + " downloaded");
+  if (up + deleted === 0) console.log("  the branch " + info.branch + " has no new changes from " + dir);
   else {
-    console.log("  the changes are on branch " + branch + "; the main line changes when you merge it:");
-    console.log("    mirabase branch merge " + branch + " --message 'Sync x' --space " + flag("--space"));
+    console.log("  the changes are on branch " + info.branch + "; the main line changes when you merge it:");
+    console.log("    mirabase branch merge " + info.branch + " --message 'Sync x' --space " + flag("--space"));
   }
   process.exit(0);
 }
@@ -84,15 +93,35 @@ if (cmd === "branch" && rest[0] === "merge") {
     console.error("mirabase: 403 proposal_required");
     process.exit(1);
   }
+  if (process.env.FAKE_MERGE_CONFLICT) {
+    console.error('{"error":{"code":"merge_conflict","message":"Main changed."}}');
+    console.error("mirabase: 409 merge_conflict");
+    process.exit(1);
+  }
   const branch = rest[1];
+  const paths = rest.flatMap((arg, i) => (arg === "--paths" ? [rest[i + 1]] : []));
   const b = join(remote, "branches", branch), main = join(remote, "main");
-  const authors = JSON.parse(readFileSync(join(remote, "authors.json"), "utf8"));
-  const merged = [];
-  for (const f of files(b)) if (!same(join(b, f), join(main, f))) { put(join(b, f), join(main, f)); merged.push("/" + f); authors["/" + f] = "${ME}"; }
-  writeFileSync(join(remote, "authors.json"), JSON.stringify(authors));
-  console.log(JSON.stringify({ branch_id: branch, state: "merged", merged, skipped: [], merged_items: merged.map((path) => ({ path, op: "update" })), skipped_items: [] }, null, 2));
+  // The branch started as a copy of main: a file only on main was deleted on the branch.
+  let changed = [...new Set([...files(b), ...files(main)])].filter((f) => !same(join(b, f), join(main, f))).sort();
+  if (paths.length > 1000 || (paths.length === 0 && changed.length > 1000)) {
+    console.error('{"error":{"code":"merge_too_large","message":"A merge takes at most 1000 paths."}}');
+    console.error("mirabase: 409 merge_too_large");
+    process.exit(1);
+  }
+  if (paths.length > 0) changed = changed.filter((f) => paths.includes("/" + f));
+  const items = [];
+  for (const f of changed) {
+    if (existsSync(join(b, f))) { items.push({ path: "/" + f, op: existsSync(join(main, f)) ? "update" : "create" }); put(join(b, f), join(main, f)); }
+    else { items.push({ path: "/" + f, op: "delete" }); unlinkSync(join(main, f)); }
+  }
+  const after = paths.length > 0 ? "active" : "merged";
+  setState(branch, after);
+  appendFileSync(join(remote, "merges.jsonl"), JSON.stringify({ branch, message: flag("--message"), paths: items.map((item) => item.path) }) + "\\n");
+  // Written at once: console.log to a pipe can lose its end at process.exit.
+  writeFileSync(1, JSON.stringify({ branch_id: branch, state: after, merged: items.map((item) => item.path), skipped: [], merged_items: items, skipped_items: [] }, null, 2) + "\\n");
   process.exit(0);
 }
+if (cmd === "branch" && rest[0] === "abandon") { setState(rest[1], "abandoned"); process.exit(0); }
 console.error("stand-in mirabase: unknown command " + cmd);
 process.exit(2);
 `;
@@ -126,11 +155,6 @@ before(async () => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(value));
     };
-    if (req.method === "GET" && url.pathname === "/v2/whoami") return send(200, { tenant_id: "t1", principal: { id: ME, kind: "agent" }, display_name: "InkOS mirror", effective_capabilities: ["knowledge:read", "knowledge:write"] });
-    if (req.method === "GET" && url.pathname === `/v2/spaces/${SPACE}/files/versions`) {
-      const author = JSON.parse(readFileSync(join(remote, "authors.json"), "utf8"))[url.searchParams.get("path")];
-      return send(200, { data: [{ id: "ver_1", entry_id: "ent_1", status: "ready", created_at: "2026-12-18T00:00:00Z", written_by: null, ...(author ? { author_principal_id: author } : {}) }] });
-    }
     if (req.method === "POST" && url.pathname === "/v2/retrieval/context") return send(200, { pack_id: "pk_9", rendered: { text: CONTEXT_TEXT }, tokens_used: 120 });
     return send(404, { error: { code: "not_found" } });
   });
@@ -174,7 +198,6 @@ function makeRemote() {
   remote = mkdtempSync(join(tmpdir(), "inkos-remote-"));
   mkdirSync(join(remote, "main"));
   mkdirSync(join(remote, "branches"));
-  writeFileSync(join(remote, "authors.json"), "{}");
 }
 
 /** Every file under a folder with a digest of its bytes, to show that a folder was not changed. */
@@ -203,7 +226,7 @@ function run(args, env = {}) {
   });
 }
 
-const mirror = (project, extra = []) => run(["mirror", "--project", project.root, "--book", BOOK, "--space", SPACE, "--mirabase", join(cliDir, "mirabase"), ...extra]);
+const mirror = (project, extra = [], env = {}) => run(["mirror", "--project", project.root, "--book", BOOK, "--space", SPACE, "--mirabase", join(cliDir, "mirabase"), ...extra], env);
 
 // --- the skill -----------------------------------------------------------------------------------------------------
 
@@ -229,6 +252,8 @@ test("the skill keeps the book folder InkOS's: no sync or mount on it, both layo
   assert.match(text, /only after the user says yes/i);
   assert.match(text, /do not retry with another key/i);
   assert.match(text, /budget_tokens/);
+  // The mirror's way out of a held-back file, and the branch errors a run can meet.
+  for (const marker of ["--adopt", "branch_limit_reached", "merge_too_large", ".inkos-mirror.json"]) assert.ok(text.includes(marker), marker);
 });
 
 // --- mirror --------------------------------------------------------------------------------------------------------
@@ -254,10 +279,27 @@ test("mirror finds the book in InkOS 2.0's layout", async () => {
   assert.ok(result.stdout.includes("/story/current_focus.md"));
 });
 
+const branchStates = () => (existsSync(join(remote, "states.json")) ? JSON.parse(readFileSync(join(remote, "states.json"), "utf8")) : {});
+const merges = () => (existsSync(join(remote, "merges.jsonl")) ? readFileSync(join(remote, "merges.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+const record = () => JSON.parse(main(RECORD)).files;
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+const ROLE = "story/roles/主要角色/林照.md";
+
+/** A person or another agent changes (or, without content, deletes) a file on main of the book Space. */
+function changeInSpace(path, content) {
+  const at = join(remote, "main", path);
+  if (content === undefined) unlinkSync(at);
+  else {
+    mkdirSync(dirname(at), { recursive: true });
+    writeFileSync(at, content);
+  }
+}
+
 test("the first mirror syncs a fresh staging copy twice, merges once with the message, and leaves the book folder as it was", async () => {
   makeRemote();
   const project = makeProject();
   const before = tree(project.book);
+  requests.length = 0;
   const result = await mirror(project, ["--merge", "--message", "ch 1 by InkOS"]);
   assert.equal(result.code, 0, result.stderr + result.stdout);
   assert.deepEqual(tree(project.book), before, "the book folder is unchanged");
@@ -271,9 +313,14 @@ test("the first mirror syncs a fresh staging copy twice, merges once with the me
   assert.deepEqual(merge.args.slice(0, 2), ["merge", "br_0"]);
   assert.equal(merge.args[merge.args.indexOf("--message") + 1], "ch 1 by InkOS");
   assert.equal(merge.args[merge.args.indexOf("--space") + 1], SPACE);
-  assert.equal(main("story/roles/主要角色/林照.md"), "# 林照\n左手完好。\n");
+  assert.ok(!merge.args.includes("--paths"), "a merge under 1000 paths takes the whole branch");
+  assert.equal(main(ROLE), "# 林照\n左手完好。\n");
   assert.equal(main("chapters/0001_开端.md"), "# 第一章 开端\n雪落北国。\n");
   for (const left of ["story/memory.db", "story/snapshots", "story/runtime", "chapters/.versions"]) assert.ok(!existsSync(join(remote, "main", left)), left);
+  assert.equal(record()["/chapters/0001_开端.md"], sha("# 第一章 开端\n雪落北国。\n"), "the record holds what the mirror wrote");
+  assert.equal(record()["/story/memory.db"], undefined);
+  assert.deepEqual(branchStates(), { br_0: "merged" });
+  assert.equal(requests.length, 0, "the mirror calls the API only through the CLI");
   assert.match(result.stdout, /merged/);
 });
 
@@ -281,27 +328,206 @@ test("a change someone else made in the Space is held back, not overwritten, and
   makeRemote();
   const project = makeProject();
   assert.equal((await mirror(project, ["--merge", "--message", "ch 1 by InkOS"])).code, 0);
-  // A person changes a role file in the Space (no agent author); InkOS writes chapter 2 and moves its focus.
-  writeFileSync(join(remote, "main", "story/roles/主要角色/林照.md"), "# 林照\n右手已残。\n");
-  const authors = JSON.parse(readFileSync(join(remote, "authors.json"), "utf8"));
-  delete authors["/story/roles/主要角色/林照.md"];
-  writeFileSync(join(remote, "authors.json"), JSON.stringify(authors));
+  // A person changes a role file in the Space; InkOS changes the same file, moves its focus and writes chapter 2.
+  changeInSpace(ROLE, "# 林照\n右手已残。\n");
+  writeFileSync(join(project.book, ROLE), "# 林照\n左手完好，佩剑。\n");
   writeFileSync(join(project.book, "story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
   writeFileSync(join(project.book, "chapters/0002_北境.md"), "# 第二章 北境\n");
   const before = tree(project.book);
-  requests.length = 0;
 
   const result = await mirror(project, ["--merge", "--message", "ch 2 by InkOS"]);
   assert.equal(result.code, 3, result.stderr + result.stdout);
   assert.match(result.stdout, /\/story\/roles\/主要角色\/林照\.md/);
-  assert.equal(main("story/roles/主要角色/林照.md"), "# 林照\n右手已残。\n", "the person's change stays on main");
+  assert.match(result.stdout, /--adopt/, "says how to let InkOS's version win once the user decides");
+  assert.equal(main(ROLE), "# 林照\n右手已残。\n", "the person's change stays on main");
   assert.equal(main("story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
   assert.equal(main("chapters/0002_北境.md"), "# 第二章 北境\n");
   assert.deepEqual(tree(project.book), before, "the book folder is unchanged");
-  assert.ok(requests.some((request) => request.path === "/v2/whoami"));
-  const asked = requests.filter((request) => request.path.endsWith("/files/versions")).map((request) => request.query.path).sort();
-  assert.deepEqual(asked, ["/story/current_focus.md", "/story/roles/主要角色/林照.md"], "only files that differ are looked up");
-  assert.ok(requests.every((request) => request.auth === "Bearer mb_test_not_a_real_key"));
+  assert.equal(record()["/" + ROLE], sha("# 林照\n左手完好。\n"), "the record keeps what the mirror last wrote there");
+});
+
+test("once the author makes the Space's change in InkOS, later InkOS edits of that file are mirrored again", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge", "--message", "ch 1 by InkOS"])).code, 0);
+  changeInSpace(ROLE, "# 林照\n右手已残。\n");
+  assert.equal((await mirror(project, ["--merge"])).code, 3);
+  // The author makes the same change in InkOS: nothing to copy, and the mirror takes the file back.
+  writeFileSync(join(project.book, ROLE), "# 林照\n右手已残。\n");
+  const settled = await mirror(project, ["--merge", "--message", "role file settled"]);
+  assert.equal(settled.code, 0, settled.stderr + settled.stdout);
+  assert.equal(record()["/" + ROLE], sha("# 林照\n右手已残。\n"));
+  // A later chapter changes it again in InkOS.
+  writeFileSync(join(project.book, ROLE), "# 林照\n右手已残，改用左手剑。\n");
+  const next = await mirror(project, ["--merge", "--message", "ch 3 by InkOS"]);
+  assert.equal(next.code, 0, next.stderr + next.stdout);
+  assert.equal(main(ROLE), "# 林照\n右手已残，改用左手剑。\n");
+});
+
+test("a branch the user merges with their own key does not hold the book's files back later", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--message", "ch 1 by InkOS"])).code, 0);
+  assert.deepEqual(readdirSync(join(remote, "main")), []);
+  // The user merges the printed branch themselves: who wrote main does not matter, only what it holds.
+  execFileSync(join(cliDir, "mirabase"), ["branch", "merge", "br_0", "--message", "ch 1 by InkOS", "--space", SPACE], {
+    env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, FAKE_REMOTE: remote },
+  });
+  writeFileSync(join(project.book, "story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
+  const next = await mirror(project, ["--merge", "--message", "ch 2 by InkOS"]);
+  assert.equal(next.code, 0, next.stderr + next.stdout);
+  assert.equal(main("story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
+});
+
+test("--adopt writes InkOS's version over a held-back file once the user says so", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge", "--message", "ch 1 by InkOS"])).code, 0);
+  changeInSpace(ROLE, "# 林照\n右手已残。\n");
+  const held = await mirror(project, ["--merge"]);
+  assert.equal(held.code, 3);
+  const adopted = await mirror(project, ["--merge", "--message", "InkOS's role file wins", "--adopt", `/${ROLE}`]);
+  assert.equal(adopted.code, 0, adopted.stderr + adopted.stdout);
+  assert.equal(main(ROLE), "# 林照\n左手完好。\n");
+  assert.equal(merges().at(-1).message, "InkOS's role file wins");
+});
+
+test("a Space that already holds the book's files: identical ones are taken over, a different one is held back", async () => {
+  makeRemote();
+  const project = makeProject();
+  changeInSpace("chapters/0001_开端.md", "# 第一章 开端\n雪落北国。\n");
+  changeInSpace("story/current_focus.md", "# 当前焦点\n旧的焦点。\n");
+  const result = await mirror(project, ["--merge", "--message", "first mirror"]);
+  assert.equal(result.code, 3, result.stderr + result.stdout);
+  assert.equal(main("story/current_focus.md"), "# 当前焦点\n旧的焦点。\n");
+  assert.equal(record()["/chapters/0001_开端.md"], sha("# 第一章 开端\n雪落北国。\n"));
+  assert.equal(record()["/story/current_focus.md"], undefined);
+});
+
+test("a chapter InkOS deletes is deleted in the Space, and a file someone deleted in the Space is not added again", async () => {
+  makeRemote();
+  const project = makeProject();
+  writeFileSync(join(project.book, "chapters/0002_北境.md"), "# 第二章 北境\n");
+  assert.equal((await mirror(project, ["--merge", "--message", "ch 2 by InkOS"])).code, 0);
+  // InkOS deletes a chapter by moving it into chapters/.trash (packages/core/src/state/chapter-delete.ts).
+  renameSync(join(project.book, "chapters/0002_北境.md"), join(project.book, "chapters/.trash/0002_北境.md"));
+  changeInSpace(ROLE);
+  const result = await mirror(project, ["--merge", "--message", "ch 2 deleted in InkOS"]);
+  assert.equal(result.code, 3, result.stderr + result.stdout);
+  assert.ok(!existsSync(join(remote, "main", "chapters/0002_北境.md")), "the deleted chapter leaves main");
+  assert.match(result.stdout, /deleted \/chapters\/0002_北境\.md/);
+  assert.ok(!existsSync(join(remote, "main", ROLE)), "the file deleted in the Space stays deleted");
+  assert.match(result.stdout, /deleted in the Space/);
+  assert.equal(record()["/chapters/0002_北境.md"], undefined);
+});
+
+test("the record in the Space cannot point the mirror at files outside the book", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge"])).code, 0);
+  // Anyone who can write the Space can write the record: an entry that climbs out of the staging folder, with the
+  // digest of the file it names, must not make the mirror delete that file.
+  const temp = mkdtempSync(join(tmpdir(), "inkos-temp-"));
+  writeFileSync(join(temp, "victim.txt"), "keep me");
+  const forged = JSON.parse(main(RECORD));
+  forged.files["/chapters/../../../victim.txt"] = sha("keep me");
+  changeInSpace(RECORD, JSON.stringify(forged));
+  const result = await mirror(project, ["--merge"], { TMPDIR: temp });
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.equal(readFileSync(join(temp, "victim.txt"), "utf8"), "keep me");
+  assert.match(result.stdout, /nothing to mirror/, "the forged entry is ignored");
+});
+
+test("a mirror run leaves no branch open unless it waits for the user's review", async () => {
+  makeRemote();
+  const project = makeProject();
+  assert.equal((await mirror(project, ["--merge"])).code, 0);
+  // Nothing new: the branch the first sync opened is abandoned.
+  const same = await mirror(project, ["--merge"]);
+  assert.equal(same.code, 0, same.stderr + same.stdout);
+  assert.match(same.stdout, /nothing to mirror/);
+  assert.equal(branchStates().br_1, "abandoned");
+  // Only a held-back file.
+  changeInSpace(ROLE, "# 林照\n右手已残。\n");
+  writeFileSync(join(project.book, ROLE), "# 林照\n左手完好，佩剑。\n");
+  assert.equal((await mirror(project, ["--merge"])).code, 3);
+  assert.equal(branchStates().br_2, "abandoned");
+  // A failure after the branch was opened.
+  writeFileSync(join(project.book, "story/current_focus.md"), "# 当前焦点\n林照抵达北境。\n");
+  const failed = await mirror(project, ["--merge"], { FAKE_SYNC_FAIL: "1" });
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /upload failed/);
+  assert.equal(branchStates().br_3, "abandoned");
+  // A merge conflict: running the mirror again is the fix.
+  const conflict = await mirror(project, ["--merge"], { FAKE_MERGE_CONFLICT: "1" });
+  assert.equal(conflict.code, 1);
+  assert.match(conflict.stderr, /merge_conflict/);
+  assert.equal(branchStates().br_4, "abandoned");
+  // Waiting for the user's review: left open, with the commands that merge or abandon it.
+  const review = await mirror(project, []);
+  assert.equal(review.code, 3);
+  assert.equal(branchStates().br_5, "active");
+  assert.match(review.stdout, /mirabase branch abandon br_5/);
+  // The Space holds as many branches as it may.
+  const limit = await mirror(project, ["--merge"], { FAKE_BRANCH_LIMIT: "1" });
+  assert.equal(limit.code, 1);
+  assert.match(limit.stderr, /branch_limit_reached/);
+  assert.match(limit.stderr, /mirabase branch list/);
+});
+
+test("a merge refused for review says how to propose the change instead, and keeps the branch for it", async () => {
+  makeRemote();
+  const project = makeProject();
+  const result = await mirror(project, ["--merge"], { FAKE_MERGE_REFUSED: "1" });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /proposal_required/);
+  assert.match(result.stderr, /mira\.branches\.change/);
+  assert.match(result.stderr, /br_0/);
+  assert.equal(branchStates().br_0, "active");
+});
+
+test("more than 1000 changed files merge in batches of at most 1000 paths, the mirror's record last", async () => {
+  makeRemote();
+  const project = makeProject();
+  for (let number = 2; number <= 1001; number += 1) writeFileSync(join(project.book, "chapters", `${String(number).padStart(4, "0")}_c.md`), `# ${number}\n`);
+  const review = await mirror(project, ["--message", "first mirror"]);
+  assert.equal(review.code, 0, review.stderr);
+  assert.match(review.stdout, /more than 1000/);
+  const result = await mirror(project, ["--merge", "--message", "first mirror"]);
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  const done = merges();
+  assert.ok(done.length >= 2, `${done.length} merges`);
+  for (const merge of done) {
+    assert.ok(merge.paths.length <= 1000);
+    assert.equal(merge.message, "first mirror");
+  }
+  assert.ok(done.at(-1).paths.includes(`/${RECORD}`), "the record goes in the last batch");
+  assert.ok(done.slice(0, -1).every((merge) => !merge.paths.includes(`/${RECORD}`)));
+  assert.equal(readdirSync(join(remote, "main", "chapters")).length, 1002);
+  assert.equal(branchStates().br_1, "abandoned", "the emptied branch is closed");
+});
+
+test("mirror refuses while InkOS holds the book's write lock, and goes ahead past a stale one", async () => {
+  makeRemote();
+  const project = makeProject();
+  const lock = join(project.book, ".write.lock");
+  for (const held of ["{}", JSON.stringify({ version: 1, pid: process.pid, token: "t", startedAt: Date.now(), heartbeatAt: Date.now() })]) {
+    writeFileSync(lock, held);
+    const result = await mirror(project, ["--merge"]);
+    assert.equal(result.code, 1, held);
+    assert.match(result.stderr, /\.write\.lock/);
+    assert.deepEqual(calls(), []);
+  }
+  // InkOS's own rule (packages/core/src/state/manager.ts): stale when its process is gone or its heartbeat is over 3 minutes old.
+  const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+  for (const stale of [{ version: 1, pid: gone, token: "t", startedAt: Date.now(), heartbeatAt: Date.now() }, { version: 1, pid: process.pid, token: "t", startedAt: 0, heartbeatAt: Date.now() - 10 * 60_000 }]) {
+    makeRemote();
+    writeFileSync(lock, JSON.stringify(stale));
+    const result = await mirror(project, ["--merge"]);
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /stale/);
+    assert.ok(existsSync(lock), "the lock is InkOS's to remove");
+  }
 });
 
 test("without --merge nothing reaches main, and the printed merge command carries the message", async () => {
@@ -313,25 +539,6 @@ test("without --merge nothing reaches main, and the printed merge command carrie
   assert.deepEqual(readdirSync(join(remote, "main")), []);
   assert.ok(result.stdout.includes(`mirabase branch merge br_0 --message 'ch 1 by InkOS' --space ${SPACE}`), result.stdout);
   assert.ok(result.stdout.includes(`mirabase branch diff br_0 --space ${SPACE}`), result.stdout);
-});
-
-test("mirror refuses while InkOS holds the book's write lock", async () => {
-  makeRemote();
-  const project = makeProject();
-  writeFileSync(join(project.book, ".write.lock"), "{}");
-  const result = await mirror(project, ["--merge"]);
-  assert.equal(result.code, 1);
-  assert.match(result.stderr, /\.write\.lock/);
-  assert.deepEqual(calls(), []);
-});
-
-test("a merge refused for review says how to propose the change instead", async () => {
-  makeRemote();
-  const project = makeProject();
-  const result = await run(["mirror", "--project", project.root, "--book", BOOK, "--space", SPACE, "--mirabase", join(cliDir, "mirabase"), "--merge"], { FAKE_MERGE_REFUSED: "1" });
-  assert.equal(result.code, 1);
-  assert.match(result.stderr, /proposal_required/);
-  assert.match(result.stderr, /mira\.branches\.change/);
 });
 
 test("mirror rejects a change message that is not one line of 1 to 120 characters, and a book it cannot find", async () => {
@@ -401,16 +608,28 @@ test("the Phase 0 demo reads context, has InkOS write with it, and mirrors the b
   assert.match(result.stdout, /mirabase branch merge br_0/);
 });
 
-test("the Phase 0 demo merges with the change message when asked, and can mirror a sample book without InkOS", async () => {
+test("the Phase 0 demo merges with the change message when asked, and can mirror a sample book without InkOS or the context step", async () => {
   makeRemote();
   const root = mkdtempSync(join(tmpdir(), "inkos-project-"));
+  requests.length = 0;
   const result = await runDemo([root, BOOK, "ext:author:me", "ext:inkos-world:north", SPACE, "Chapter 1 of a sample book."], demoEnv({ DEMO_SAMPLE: "1", DEMO_SKIP_WRITE: "1", DEMO_MERGE: "1", DEMO_MESSAGE: "sample by demo" }));
   assert.equal(result.code, 0, result.stderr + result.stdout);
   assert.ok(!existsSync(join(remote, "inkos.jsonl")), "InkOS is not run");
+  assert.equal(requests.length, 0, "no context is built when nothing would read it");
   assert.ok(existsSync(join(root, "books", BOOK, "book.json")), "a sample book in the 1.8.0 layout");
   const merge = calls().find((call) => call.cmd === "branch");
   assert.equal(merge.args[merge.args.indexOf("--message") + 1], "sample by demo");
   assert.ok(readdirSync(join(remote, "main", "chapters")).length > 0);
+});
+
+test("the Phase 0 demo refuses a sample book that InkOS would be asked to write", async () => {
+  makeRemote();
+  const root = mkdtempSync(join(tmpdir(), "inkos-project-"));
+  const result = await runDemo([root, BOOK, "ext:author:me", "ext:inkos-world:north", SPACE, "Chapter 1."], demoEnv({ DEMO_SAMPLE: "1" }));
+  assert.equal(result.code, 2);
+  assert.match(result.stderr, /DEMO_SKIP_WRITE=1/);
+  assert.ok(!existsSync(join(root, "books")), "no sample book is made");
+  assert.deepEqual(calls(), []);
 });
 
 // --- context -------------------------------------------------------------------------------------------------------
@@ -460,4 +679,18 @@ test("context refuses plain http to a public host and a budget outside 500 to 16
   assert.equal(budget.code, 2);
   assert.equal(requests.length, 0);
   assert.ok(!existsSync(out));
+});
+
+test("context says when the API cannot be reached, at once for a refused connection", async () => {
+  makeRemote();
+  const closed = createServer();
+  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const { port } = closed.address();
+  await new Promise((resolve) => closed.close(resolve));
+  const started = Date.now();
+  const result = await run(["context", "--spaces", "ext:author:me", "--task", "t", "--out", join(remote, "guidance.md")], { MIRABASE_API_URL: `http://127.0.0.1:${port}` });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /could not reach the Mirabase API/);
+  assert.match(result.stderr, /MIRABASE_API_URL/);
+  assert.ok(Date.now() - started < 5000, "a refused connection is not retried");
 });

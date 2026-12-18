@@ -4,32 +4,37 @@
 //   node inkos-mirabase.mjs context --spaces <id,id,...> --task "<one or two sentences>" [--goal "<the author's goal>"]
 //                                   [--budget 2500] --out <file>
 //   node inkos-mirabase.mjs mirror --project <InkOS project> --book <book id> --space <book Space>
-//                                  [--message "ch 13 by InkOS"] [--merge] [--dry-run] [--mirabase <path of the CLI>]
+//                                  [--message "ch 13 by InkOS"] [--merge] [--adopt <path>]... [--dry-run] [--mirabase <path of the CLI>]
 //
 // context: builds token-budgeted context from the named Spaces and writes it as a guidance file for
 //   `inkos write next <book-id> --context-file <file>`. The author's goal, when given, is the file's only plain line;
 //   everything from Mirabase is a list item under a heading, because InkOS 1.8 takes the first other line as the
-//   chapter's goal.
+//   chapter's starting goal (its planner refines it from the whole file), and InkOS 2.0 hands the whole file to its
+//   writer as the instruction.
 // mirror: copies the book's book.json, story/ and chapters/ (not what InkOS rebuilds or keeps for itself) into a new
-//   staging folder, syncs that copy to a new branch of the book Space with the mirabase CLI, and merges it with the
-//   message when --merge is given. The book folder is only read. A file that someone else changed in the Space since
-//   it was last mirrored is held back, so that change stays on main.
+//   staging folder, deletes there what InkOS deleted, syncs that copy to a new branch of the book Space with the
+//   mirabase CLI, and merges it with the message when --merge is given (in batches when over 1000 files). The book
+//   folder is only read. /.inkos-mirror.json in the Space records what the mirror last wrote; a file someone changed
+//   or deleted in the Space since then is held back, so that change stays on main, unless --adopt names it. A run that
+//   has nothing to merge, or fails, abandons its branch.
 //
 // Reads MIRABASE_API_KEY (required) and MIRABASE_API_URL (default https://api.mirabase.io) from the environment; the
 // CLI reads the same two. The address must be https, or plain http on a host that stays private. Never prints the key.
-// Exit codes: 0 done; 1 failed, nothing merged; 2 wrong arguments; 3 mirrored, but some files were held back.
+// Exit codes: 0 done; 1 failed, nothing merged (but earlier batches of a batched merge); 2 wrong arguments; 3 mirrored,
+// but some files were held back.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 const USAGE = `usage:
   node inkos-mirabase.mjs context --spaces <id,id,...> --task "<task>" [--goal "<goal>"] [--budget 2500] --out <file>
-  node inkos-mirabase.mjs mirror --project <dir> --book <book id> --space <space> [--message m] [--merge] [--dry-run] [--mirabase <cli>]`;
+  node inkos-mirabase.mjs mirror --project <dir> --book <book id> --space <space> [--message m] [--merge] [--adopt <path>]... [--dry-run] [--mirabase <cli>]`;
 const OPTIONS = {
   context: { values: ["--spaces", "--task", "--goal", "--budget", "--out"], flags: [] },
-  mirror: { values: ["--project", "--book", "--space", "--message", "--mirabase"], flags: ["--merge", "--dry-run"] },
+  mirror: { values: ["--project", "--book", "--space", "--message", "--mirabase"], lists: ["--adopt"], flags: ["--merge", "--dry-run"] },
 };
 
 class UsageError extends Error {}
@@ -42,10 +47,12 @@ function parseArgs(argv) {
   for (let i = 0; i < rest.length; i += 1) {
     const name = rest[i];
     const key = name.slice(2).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+    const list = known.lists?.includes(name);
     if (known.flags.includes(name)) args[key] = true;
-    else if (known.values.includes(name)) {
+    else if (known.values.includes(name) || list) {
       if (rest[i + 1] === undefined) throw new UsageError(`${name} needs a value\n${USAGE}`);
-      args[key] = rest[(i += 1)];
+      const value = rest[(i += 1)];
+      args[key] = list ? [...(args[key] ?? []), value] : value;
     } else throw new UsageError(`unknown option ${name}\n${USAGE}`);
   }
   return args;
@@ -86,15 +93,19 @@ function checkConnection() {
   }
 }
 
-// One request, retried up to three times when trying again can help: 429, 409 space_busy, 502 to 504, or no response.
-// Every call here only reads or builds context, so repeating it is safe.
+// One request, retried up to three times when trying again can help: 429, 409 space_busy, 502 to 504, or no response
+// (but not a refused connection or an unknown host, which waiting does not fix). Every call here only reads or builds
+// context, so repeating it is safe.
 async function call(method, path, init = {}) {
   for (let attempt = 1; ; attempt += 1) {
     let response;
     try {
       response = await fetch(`${api}${path}`, { method, ...init, headers: { Authorization: `Bearer ${key}`, ...init.headers } });
     } catch (error) {
-      if (attempt === 4) throw error;
+      const code = error.cause?.code ?? error.code;
+      if (attempt === 4 || code === "ECONNREFUSED" || code === "ENOTFOUND") {
+        throw new Error(`could not reach the Mirabase API${code ? ` (${code})` : ""}: check MIRABASE_API_URL and that the server is running`);
+      }
     }
     if (response) {
       const busy = response.status === 409 && (await response.clone().json().catch(() => ({}))).error?.code === "space_busy";
@@ -147,6 +158,13 @@ async function context(args) {
 
 // --- mirror --------------------------------------------------------------------------------------------------------
 
+/** The mirror's record in the book Space: the SHA-256 of each file as the mirror last wrote it there. */
+const RECORD = ".inkos-mirror.json";
+/** The most paths one merge takes (409 merge_too_large above it). */
+const MERGE_LIMIT = 1000;
+/** InkOS's lease on .write.lock: a lock whose heartbeat is older than this is stale (packages/core/src/state/manager.ts). */
+const LOCK_LEASE_MS = 3 * 60_000;
+
 /** The book folder: InkOS 1.8 keeps books in books/<id>, InkOS 2.0 in works/<id>/source. */
 function bookFolder(project, book) {
   if (!/^[^/\\]+$/.test(book) || book === "." || book === "..") throw new UsageError("--book must be a book id, as `inkos book list` shows it");
@@ -179,6 +197,40 @@ async function bookFiles(bookDir) {
   return out.filter(mirrored).sort();
 }
 
+function processGone(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+
+/** Stops while InkOS holds the book's .write.lock. A lock InkOS itself treats as stale (its process is gone, or its
+ * heartbeat is over three minutes old) does not stop the mirror; InkOS removes it on its next write. */
+function checkLock(bookDir, when) {
+  const at = join(bookDir, ".write.lock");
+  let raw;
+  try {
+    raw = readFileSync(at, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  let lock = {};
+  try {
+    lock = JSON.parse(raw) ?? {};
+  } catch {
+    const pid = /pid:(\d+)/.exec(raw)?.[1];
+    if (pid) lock = { pid: Number(pid) };
+  }
+  const heartbeat = lock.heartbeatAt ?? lock.startedAt ?? statSync(at).mtimeMs;
+  const gone = Number.isInteger(lock.pid) && lock.pid > 0 && processGone(lock.pid);
+  const expired = lock.version === 1 && typeof lock.token === "string" && Date.now() - heartbeat > LOCK_LEASE_MS;
+  if (!gone && !expired) throw new Error(`InkOS ${when} this book (${at} is present): run the mirror again when it is done`);
+  if (when === "is writing") console.log(`ignoring a stale ${at} (${gone ? `InkOS process ${lock.pid} is gone` : "no heartbeat for over three minutes"}); InkOS removes it on its next write`);
+}
+
 /** The message rule of the API: one line of 1 to 120 characters. */
 function changeMessage(args) {
   const message = args.message ?? `Mirror of InkOS book ${args.book}`.slice(0, 120);
@@ -200,21 +252,91 @@ function runCli(cli, cliArgs, env) {
   return result;
 }
 
+/** Runs `mirabase sync --once` on the staging folder and returns the branch it synced with. */
 function sync(cli, stage, space, env) {
   const result = runCli(cli, ["sync", stage, "--space", space, "--once"], env);
-  if (result.status !== 0) throw new Error(`mirabase sync failed (exit ${result.status}):\n${(result.stderr + result.stdout).trim()}`);
-  return result.stdout;
+  const text = (result.stderr + result.stdout).trim();
+  if (result.status !== 0) {
+    const limit = /branch_limit_reached/.test(text)
+      ? `\nThe Space holds as many open branches as it may. List them with \`mirabase branch list --space ${quote(space)}\` and, with the user's yes, abandon old mirror branches (named sync-<host>-<time>).`
+      : "";
+    throw new Error(`mirabase sync failed (exit ${result.status}):\n${text}${limit}`);
+  }
+  const branch = /changes are on branch (\S+?);/.exec(result.stdout)?.[1] ?? /the branch (\S+) has no new changes/.exec(result.stdout)?.[1];
+  if (!branch) throw new Error(`could not read the branch from the output of mirabase sync:\n${result.stdout.trim()}`);
+  return branch;
 }
 
-/** Whether the newest version of a file on main was written by this key's own principal. */
-async function writtenByMe(space, path, me) {
-  const versions = await json(await call("GET", `/v2/spaces/${space}/files/versions?path=${encodeURIComponent(path)}&limit=1`), `versions of ${path}`);
-  return me.kind === "agent" && versions.data?.[0]?.author_principal_id === me.id;
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** The mirror's record as it is on main; empty when there is none or it is not the record's shape. Anyone who can
+ * write the Space can write it, so only entries for paths the mirror itself writes are kept. */
+async function readRecord(stage) {
+  let files;
+  try {
+    files = JSON.parse(await readFile(join(stage, RECORD), "utf8")).files;
+  } catch {
+    return {};
+  }
+  if (!files || typeof files !== "object" || Array.isArray(files)) return {};
+  const ours = (key) => {
+    const rel = key.slice(1);
+    const parts = rel.split("/");
+    return key.startsWith("/") && !parts.some((part) => part === "" || part === "." || part === "..") && mirrored(rel) && (rel === "book.json" || /^(story|chapters)\//.test(rel));
+  };
+  return Object.fromEntries(Object.entries(files).filter(([key, hash]) => ours(key) && typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash)));
+}
+
+/**
+ * Brings the staging copy of main to the book's files, path by path, and returns what changed and what was held back.
+ * A path is changed only where main still holds what the mirror last wrote there (or, for a path the mirror never
+ * wrote, nothing): then InkOS's version is written, or the file deleted when InkOS no longer has it. Anywhere else
+ * someone changed or deleted the file in the Space, and it is held back unless the user chose InkOS's version for it
+ * (--adopt). A file that main already holds as InkOS has it is taken (back) into the record.
+ */
+async function applyBook(stage, book, record, adopt) {
+  const next = { ...record };
+  const changes = [];
+  const heldBack = [];
+  const rels = [...new Set([...book.keys(), ...Object.keys(record).map((key) => key.slice(1))])].sort();
+  for (const rel of rels) {
+    const key = `/${rel}`;
+    const source = book.get(rel);
+    const target = join(stage, rel);
+    const current = existsSync(target) ? await readFile(target) : undefined;
+    if (source !== undefined && current?.equals(source)) {
+      next[key] = sha256(source);
+      continue;
+    }
+    if (source === undefined && current === undefined) {
+      delete next[key];
+      continue;
+    }
+    const untouched = record[key] === undefined ? current === undefined : current !== undefined && sha256(current) === record[key];
+    if (!untouched && !adopt.has(key)) {
+      const why = current === undefined ? "deleted in the Space" : source === undefined ? "deleted in InkOS, changed in the Space" : "changed in the Space";
+      heldBack.push(`${key} (${why})`);
+      continue;
+    }
+    if (source === undefined) {
+      await unlink(target);
+      delete next[key];
+      changes.push({ path: key, line: `deleted ${key}` });
+    } else {
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, source);
+      next[key] = sha256(source);
+      changes.push({ path: key, line: `${current === undefined ? "added" : "updated"} ${key}` });
+    }
+  }
+  return { next, changes, heldBack };
 }
 
 async function mirror(args) {
   if (!args.project || !args.book || !args.space) throw new UsageError(USAGE);
   if (/[\s/?#%\\]/.test(args.space)) throw new UsageError("--space must be a Space id such as ext:inkos:<project>:<book-id>");
+  const adopt = new Set(args.adopt ?? []);
+  for (const path of adopt) if (!path.startsWith("/")) throw new UsageError("--adopt takes a path as the mirror printed it, starting with /");
   const message = changeMessage(args);
   const bookDir = bookFolder(args.project, args.book);
   const files = await bookFiles(bookDir);
@@ -223,74 +345,104 @@ async function mirror(args) {
     for (const rel of files) console.log(`  /${rel}`);
     return 0;
   }
-  if (existsSync(join(bookDir, ".write.lock"))) throw new Error(`InkOS is writing this book (${join(bookDir, ".write.lock")} is present): run the mirror again when it is done`);
+  // The book is read once, between two looks at InkOS's lock, so one mirror never carries half of an InkOS run.
+  checkLock(bookDir, "is writing");
+  const book = new Map();
+  for (const rel of files) book.set(rel, await readFile(join(bookDir, rel)));
+  checkLock(bookDir, "started writing while the mirror read");
   checkConnection();
   const cli = args.mirabase ?? "mirabase";
   runCli(cli, ["version"], process.env);
 
-  // A new staging folder and CLI state each time: the sync opens a new branch from main, and the book folder itself is
-  // never handed to the CLI, which would write the Space's files into it.
+  // A new staging folder and CLI state each time: the first sync opens a new branch from main, and the book folder
+  // itself is never handed to the CLI, which would write the Space's files into it.
   const work = mkdtempSync(join(tmpdir(), "inkos-mirror-"));
   const stage = join(work, "space");
   const env = { ...process.env, MIRABASE_STATE_DIR: join(work, "state") };
+  let branch;
+  let keepBranch = false; // true when the branch must stay: merged, waiting for the user's review, or kept for proposals
   try {
     await mkdir(stage);
-    sync(cli, stage, args.space, env); // pulls main into the staging folder
-    const changed = [];
-    const heldBack = [];
-    let me;
-    for (const rel of files) {
-      const source = await readFile(join(bookDir, rel));
-      const target = join(stage, rel);
-      const current = existsSync(target) ? await readFile(target) : undefined;
-      if (current?.equals(source)) continue;
-      if (current !== undefined) {
-        me ??= (await json(await call("GET", `/v2/whoami`), "whoami")).principal;
-        if (!(await writtenByMe(args.space, `/${rel}`, me))) {
-          heldBack.push(`/${rel}`);
-          continue;
-        }
-      }
-      await mkdir(dirname(target), { recursive: true });
-      await writeFile(target, source);
-      changed.push(`${current === undefined ? "added" : "updated"} /${rel}`);
+    branch = sync(cli, stage, args.space, env); // pulls main into the staging folder
+    const record = await readRecord(stage);
+    const { next, changes, heldBack } = await applyBook(stage, book, record, adopt);
+    if (JSON.stringify(next, Object.keys(next).sort()) !== JSON.stringify(record, Object.keys(record).sort())) {
+      const files = Object.fromEntries(Object.keys(next).sort().map((key) => [key, next[key]]));
+      const about = "Written by the inkos-with-mirabase mirror: the SHA-256 of each file as the mirror last wrote it here. A file whose content differs was changed in this Space and is not overwritten.";
+      await writeFile(join(stage, RECORD), `${JSON.stringify({ about, book: args.book, files }, null, 2)}\n`);
+      changes.push({ path: `/${RECORD}`, line: `updated /${RECORD}, the mirror's record` });
     }
-    if (changed.length === 0) console.log(`nothing to mirror: ${args.space} already has this book's files`);
+    for (const path of adopt) if (!changes.some((change) => change.path === path)) console.log(`--adopt ${path}: nothing held back there; left as it is`);
+    if (changes.length === 0) console.log(`nothing to mirror: ${args.space} already has this book's files`);
     else {
-      const output = sync(cli, stage, args.space, env);
-      const branch = /changes are on branch (\S+?);/.exec(output)?.[1];
-      if (!branch) throw new Error(`could not read the branch from the output of mirabase sync:\n${output.trim()}`);
-      for (const line of changed) console.log(`  ${line}`);
-      if (args.merge) mergeBranch(cli, branch, args.space, message);
+      sync(cli, stage, args.space, env);
+      for (const change of changes) console.log(`  ${change.line}`);
+      // The record goes last, so a batch that fails never leaves it ahead of the files.
+      const paths = changes.map((change) => change.path).filter((path) => path !== `/${RECORD}`);
+      if (paths.length < changes.length) paths.push(`/${RECORD}`);
+      if (args.merge) keepBranch = mergeBranch(cli, branch, args.space, message, paths);
       else {
+        keepBranch = true;
         console.log(`the changes are on branch ${branch}; review them, then merge or abandon the branch:`);
         console.log(`  mirabase branch diff ${quote(branch)} --space ${quote(args.space)}`);
         console.log(`  mirabase branch merge ${quote(branch)} --message ${quote(message)} --space ${quote(args.space)}`);
         console.log(`  mirabase branch abandon ${quote(branch)} --space ${quote(args.space)}`);
+        if (paths.length > MERGE_LIMIT) {
+          console.log(`it changes ${paths.length} files, more than 1000, the most one merge takes (409 merge_too_large): after review, abandon it and run the mirror again with --merge, which merges in batches`);
+        }
       }
     }
     if (heldBack.length === 0) return 0;
-    console.log(`held back ${heldBack.length} files that someone else changed in ${args.space} since they were last mirrored; their change stays on main and the book folder is untouched:`);
+    console.log(`held back ${heldBack.length} files that someone changed or deleted in ${args.space} since the mirror last wrote them; their state stays on main and the book folder is untouched:`);
     for (const path of heldBack) console.log(`  ${path}`);
-    if (me?.kind !== "agent") console.log("the mirror does not run as an agent, so its own earlier writes cannot be told apart from others': mirror as an agent (mirabase-access)");
+    console.log("to let InkOS's version win for one of them, once the user says so, run the mirror again with --adopt <path> (repeatable)");
     return 3;
+  } catch (error) {
+    if (error.keepBranch) keepBranch = true;
+    throw error;
   } finally {
+    if (branch && !keepBranch) abandonBranch(cli, branch, args.space);
     rmSync(work, { recursive: true, force: true });
   }
 }
 
-function mergeBranch(cli, branch, space, message) {
-  const result = runCli(cli, ["branch", "merge", branch, "--message", message, "--space", space], process.env);
+/** Closes a branch the run no longer needs; a branch that cannot be closed expires on its own. */
+function abandonBranch(cli, branch, space) {
+  const result = runCli(cli, ["branch", "abandon", branch, "--space", space], process.env);
   if (result.status !== 0) {
-    const text = (result.stderr + result.stdout).trim();
-    const review = /proposal_required/.test(text)
-      ? "\nThe key may not change some of these files directly. Merge with mira.branches.change (action merge), which proposes them to the Space owner for review."
-      : "";
-    throw new Error(`mirabase branch merge ${branch} failed:\n${text}${review}`);
+    console.error(`could not abandon branch ${branch} (it expires on its own): mirabase branch abandon ${quote(branch)} --space ${quote(space)}\n${(result.stderr + result.stdout).trim()}`);
   }
-  const merged = JSON.parse(result.stdout);
-  console.log(`merged ${merged.merged?.length ?? 0} files into main of ${space} with the message "${message}"`);
-  for (const item of merged.proposed_items ?? []) console.log(`  proposed for review: ${item.path} (${item.proposal_id})`);
+}
+
+/** Merges the branch with the message: whole when it takes one merge, else in batches of paths. Returns whether the
+ * merge closed the branch: a whole merge ends it `merged`, a merge by paths leaves it active for the caller to abandon. */
+function mergeBranch(cli, branch, space, message, paths) {
+  const batches = [];
+  if (paths.length <= MERGE_LIMIT) batches.push([]);
+  else for (let i = 0; i < paths.length; i += MERGE_LIMIT) batches.push(paths.slice(i, i + MERGE_LIMIT));
+  let merged = 0;
+  const proposed = [];
+  for (const batch of batches) {
+    const result = runCli(cli, ["branch", "merge", branch, "--message", message, ...batch.flatMap((path) => ["--paths", path]), "--space", space], process.env);
+    if (result.status !== 0) {
+      const text = (result.stderr + result.stdout).trim();
+      const review = /proposal_required/.test(text);
+      const error = new Error(
+        `mirabase branch merge ${branch} failed:\n${text}` +
+          (review
+            ? `\nThe key may not change some of these files directly. Merge branch ${branch}, which is kept for this, with mira.branches.change (action merge), which proposes them to the Space owner for review.`
+            : ""),
+      );
+      error.keepBranch = review;
+      throw error;
+    }
+    const outcome = JSON.parse(result.stdout);
+    merged += outcome.merged?.length ?? 0;
+    proposed.push(...(outcome.proposed_items ?? []));
+  }
+  console.log(`merged ${merged} files into main of ${space} with the message "${message}"${batches.length > 1 ? ` in ${batches.length} merges` : ""}`);
+  for (const item of proposed) console.log(`  proposed for review: ${item.path} (${item.proposal_id})`);
+  return batches.length === 1;
 }
 
 async function main() {

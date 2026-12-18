@@ -14,8 +14,9 @@
 #   DEMO_BUDGET=2500      token budget of the context
 #   DEMO_MESSAGE=...      the change message recorded on every merged version (default "next chapter by InkOS")
 #   DEMO_MERGE=1          merge the branch at once instead of printing the commands
-#   DEMO_SKIP_WRITE=1     skip step 2 (no InkOS, or no model for it) and mirror the book as it is
-#   DEMO_SAMPLE=1         when the book does not exist, create a small sample book in InkOS 1.8's layout first
+#   DEMO_SKIP_WRITE=1     skip steps 1 and 2 (no InkOS, or no model for it) and only mirror the book as it is
+#   DEMO_SAMPLE=1         with DEMO_SKIP_WRITE=1, when the book does not exist, create a small sample book in InkOS 1.8's
+#                         folder layout first: enough to mirror, not a book InkOS can open (no inkos.json, a short book.json)
 set -euo pipefail
 
 if [ "$#" -lt 6 ]; then
@@ -23,6 +24,10 @@ if [ "$#" -lt 6 ]; then
   exit 2
 fi
 project=$1 book=$2 author=$3 world=$4 space=$5 task=$6 goal=${7:-}
+if [ "${DEMO_SAMPLE:-}" = 1 ] && [ "${DEMO_SKIP_WRITE:-}" != 1 ]; then
+  echo "DEMO_SAMPLE=1 needs DEMO_SKIP_WRITE=1: InkOS cannot write in the sample book; create a real one with inkos init and inkos book create" >&2
+  exit 2
+fi
 script="$(cd "$(dirname "$0")/../.." && pwd)/skills/inkos-with-mirabase/scripts/inkos-mirabase.mjs"
 
 : "${MIRABASE_API_KEY:?set MIRABASE_API_KEY to a key of the agent, never the root key}"
@@ -43,16 +48,16 @@ if [ "${DEMO_SAMPLE:-}" = 1 ] && [ ! -f "$project/books/$book/book.json" ] && [ 
   printf '[{"number":1,"title":"Snow"}]\n' > "$project/books/$book/chapters/index.json"
 fi
 
-guide=$(mktemp "${TMPDIR:-/tmp}/inkos-guidance.XXXXXX")
-trap 'rm -f "$guide"' EXIT
-
-echo "== 1. context from $author, $world and $space"
-goal_option=()
-[ -n "$goal" ] && goal_option=(--goal "$goal")
-node "$script" context --spaces "$author,$world,$space" --task "$task" --budget "${DEMO_BUDGET:-2500}" \
-  ${goal_option[@]+"${goal_option[@]}"} --out "$guide"
-
 if [ "${DEMO_SKIP_WRITE:-}" != 1 ]; then
+  guide=$(mktemp "${TMPDIR:-/tmp}/inkos-guidance.XXXXXX")
+  trap 'rm -f "$guide"' EXIT
+
+  echo "== 1. context from $author, $world and $space"
+  goal_option=()
+  [ -n "$goal" ] && goal_option=(--goal "$goal")
+  node "$script" context --spaces "$author,$world,$space" --task "$task" --budget "${DEMO_BUDGET:-2500}" \
+    ${goal_option[@]+"${goal_option[@]}"} --out "$guide"
+
   echo "== 2. InkOS writes the next chapter of $book"
   (cd "$project" && inkos write next "$book" --context-file "$guide" --json)
 fi

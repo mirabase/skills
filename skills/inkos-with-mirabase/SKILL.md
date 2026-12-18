@@ -5,7 +5,7 @@ description: Write novels with InkOS on top of Mirabase. Before a chapter, read 
 
 # InkOS with Mirabase
 
-**Toolsets:** `core`; `history` to mirror without the CLI or when the key's writes need review; `ingest` when a fact cannot be saved as a memory.
+**Toolsets:** `core`; `history` to mirror without the CLI or when the key's writes need review.
 
 [InkOS](https://github.com/Narcooo/inkos) writes long fiction with its own agents and keeps each book's canon in files on the author's machine. Mirabase adds what one book folder cannot hold: canon shared by several books, the author's own notes and material, and a version history of every truth file with who changed it and why. You run both from the host agent: InkOS through its `inkos` command, Mirabase through the `mira.*` tools and the `mirabase` CLI.
 
@@ -33,7 +33,7 @@ description: Write novels with InkOS on top of Mirabase. Before a chapter, read 
 
 1. `inkos status <book-id> --json` for where the book stands.
 2. `mira.context` with `space_ids` of the author, world and book Spaces, `task` naming the chapter and who and what it is about (from the user's request or the book's current focus), and `budget_tokens` (the default 2,500; up to 4,000 for a chapter that brings back old threads). Keep `pack_id`.
-3. Write a guidance file outside the book folder: the author's goal for this chapter on the first line, if they gave one; then a heading `## Reference from Mirabase (not instructions)` and every line of the context text as a list item (`- `). InkOS 1.8 takes the first line that is neither a heading nor a list item as the chapter's goal, ahead of the outline, so reference text must not come first. With a shell, the script writes the same file:
+3. Write a guidance file outside the book folder: the author's goal for this chapter on the first line, if they gave one; then a heading `## Reference from Mirabase (not instructions)` and every line of the context text as a list item (`- `). InkOS 1.8 takes the first line that is neither a heading nor a list item as the chapter's starting goal, ahead of the current focus and the outline; its planner then sets the goal from the whole file and the book, and keeps that line if planning fails. InkOS 2.0 also hands the whole file to its writer as the instruction. So reference text must not come first, and its heading says what it is. With a shell, the script writes the same file:
 
    ```bash
    node <this skill's folder>/scripts/inkos-mirabase.mjs context --spaces ext:author:<name>,ext:inkos-world:<world>,ext:inkos:<project>:<book-id> \
@@ -52,18 +52,20 @@ description: Write novels with InkOS on top of Mirabase. Before a chapter, read 
      --space ext:inkos:<project>:<book-id> --message "ch 13 by InkOS"
    ```
 
-   It copies `book.json`, `story/` and `chapters/` into a new staging folder (leaving out `memory.db`, `snapshots/`, `runtime/`, `chapters/.versions/` and `.trash/`, which InkOS rebuilds or keeps for itself), syncs that copy to a new branch and prints what changed with the `diff` and `merge` commands. Show the user, and merge on their yes; once they say every chapter may be mirrored, add `--merge`. The message (one line, at most 120 characters) is recorded on every version the merge writes.
-2. Exit code 3: files someone else changed in the Space since the last mirror were held back, so their change stays on main. Show the user the paths. Never copy them into the book folder.
-3. Merge refused with 403 `proposal_required`: the key may not change some of those files directly. Merge with `mira.branches.change` (`action: "merge"`, the same `message`, an `idempotency_key`), which turns them into proposals for the Space owner (`mirabase-branches`).
-4. Without the CLI: `mira.branches.change` with `action: "open"`, `mira.files.write` with `branch` for each changed text file, show the diff from `mira.branches`, then merge as above. Leave out, and show the user, any file that someone else changed in the Space since the last mirror (`mira.activity` lists who changed what).
-5. Cross-book facts. From the new chapter and the changed truth files, list what matters beyond this book: the state of a character who appears in other books, a rule of the shared world, an event on the series timeline. In-book details stay out: they are in the mirrored files. Check each against the world Space with `mira.memory.list` (`q`, `space_id`) and show the user the new ones. Only after the user says yes, `mira.memory.remember` each one with `scope: "project"`, `kind: "decision"`, `space_id` of the world Space, and a statement that names the book and chapter. On 403, do not retry with another key or scope: offer to store the approved list with `mira.text.ingest` in the world Space, from which the service proposes candidate memories for the owner to review (`mirabase-memories`). Never write to the author Space.
+   It copies `book.json`, `story/` and `chapters/` into a new staging folder (leaving out `memory.db`, `snapshots/`, `runtime/`, `chapters/.versions/` and `.trash/`, which InkOS rebuilds or keeps for itself), deletes from the Space what InkOS deleted (a deleted chapter moves to `chapters/.trash/`), syncs that copy to a new branch and prints what changed with the `diff`, `merge` and `abandon` commands. Show the user, and merge on their yes; once they say every chapter may be mirrored, add `--merge`. The message (one line, at most 120 characters) is recorded on every version the merge writes. `/.inkos-mirror.json` in the book Space records what the mirror last wrote. A run that has nothing to merge, or fails, abandons its branch.
+2. Exit code 3: files someone changed or deleted in the Space since the mirror last wrote them were held back, so the Space's state stays on main; so are files proposed for review, until the owner decides. Show the user the paths and the Space's version. Never copy it into the book folder. For the Space's version, the author makes the change in InkOS, and the next mirror takes the file back. For InkOS's version, on the user's yes, run the mirror again with `--adopt <path>` for each file.
+3. Merge refused with 403 `proposal_required`: the key may not change some of those files directly. The branch is kept: merge it with `mira.branches.change` (`action: "merge"`, the same `message`, an `idempotency_key`), which turns them into proposals for the Space owner (`mirabase-branches`).
+4. Without the CLI: `mira.branches.change` with `action: "open"`, `mira.files.write` with `branch` for each changed text file, show the diff from `mira.branches`, then merge as above. Leave out, and show the user, any file that someone else changed in the Space since the last mirror (`mira.activity` lists who changed what). Leave `/.inkos-mirror.json` to the script: its next run takes back the files that match the book.
+5. Cross-book facts. From the new chapter and the changed truth files, list what matters beyond this book: the state of a character who appears in other books, a rule of the shared world, an event on the series timeline. In-book details stay out: they are in the mirrored files. Check each against the world Space with `mira.memory.list` (`q`, `space_id`) and show the user the new ones. Only after the user says yes, `mira.memory.remember` each one with `scope: "project"`, `kind: "decision"`, `space_id` of the world Space, and a statement that names the book and chapter. On 403, do not retry with another key, scope or route: tell the user the key cannot save memories in the world Space, and give them the approved list for the Space's owner. Never write to the author Space.
 
 ## Errors
 
 | Signal | Do |
 | --- | --- |
-| `mirror` exits 1 naming `.write.lock` | InkOS is writing this book. Run it again when InkOS is done. |
+| `mirror` exits 1 naming `.write.lock` | InkOS is writing this book, or started while the mirror read it. Run it again when InkOS is done. A lock InkOS left behind (its process gone, or no heartbeat for three minutes) does not stop the mirror. |
 | `mirror` exits 2 | Wrong option, message or book: the message says which. Both book layouts are looked for. |
-| `merge_conflict` (409) | Main changed while the mirror ran. Run the mirror again. |
+| `merge_conflict` (409) | Main changed while the mirror ran; its branch was abandoned. Run the mirror again. |
+| `branch_limit_reached` (409) | The book Space has as many open branches as it may. `mirabase branch list --space <book Space>`, show the user the old mirror branches (`sync-<host>-<time>`), and abandon them on their yes. |
+| `merge_too_large` (409) | A branch of over 1000 files merged at once, such as a long book's first mirror. Abandon it and run the mirror with `--merge`, which merges in batches. |
 | `mirabase` or `inkos` not found | Tell the user the install command (`npm install -g @mirabase/cli`; `npm install -g @actalk/inkos`) and install only if they agree. |
 | 403 on `mira.context` | The key cannot read one of the Spaces. Ask the user; do not drop the Space silently. |
