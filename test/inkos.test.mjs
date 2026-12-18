@@ -77,7 +77,7 @@ const newBranch = () => {
 // loads it from the local folder, so the first sync of an empty folder downloads it and the next one applies it.
 const ignoreRules = (dir) => !existsSync(join(dir, ".mirabaseignore")) ? [] : readFileSync(join(dir, ".mirabaseignore"), "utf8").split("\\n").map((line) => line.trim()).filter(Boolean);
 const ignored = (rules, f) => rules.some((rule) => rule.endsWith("/") ? (f + "/").startsWith(rule) : f === rule || f.endsWith("/" + rule));
-if (cmd === "version") { console.log("mirabase stand-in"); process.exit(0); }
+if (cmd === "version") { writeFileSync(1, "mirabase stand-in\\n"); process.exit(0); }
 if (cmd === "branch" && rest[0] === "create") {
   const branch = newBranch();
   if (!branch) { console.error('{"error":{"code":"branch_limit_reached"}}'); console.error("mirabase: 409 branch_limit_reached"); process.exit(1); }
@@ -111,12 +111,13 @@ if (cmd === "sync") {
   writeFileSync(join(dir, ".mirabase/memory/MEMORY.md"), "read-only view");
   for (const f of files(dir)) if (!ignored(rules, f) && !same(join(dir, f), join(b, f))) { put(join(dir, f), join(b, f)); up++; }
   writeFileSync(meta, JSON.stringify({ ...info, known: files(dir), synced: true }));
-  console.log("  summary: " + up + " uploaded, 0 unchanged (skipped), " + deleted + " deleted, " + down + " downloaded");
-  if (up + deleted === 0) console.log("  the branch " + info.branch + " has no new changes from " + dir);
+  let out = "  summary: " + up + " uploaded, 0 unchanged (skipped), " + deleted + " deleted, " + down + " downloaded\\n";
+  if (up + deleted === 0) out += "  the branch " + info.branch + " has no new changes from " + dir + "\\n";
   else {
-    console.log("  the changes are on branch " + info.branch + "; the main line changes when you merge it:");
-    console.log("    mirabase branch merge " + info.branch + " --message 'Sync x' --space " + flag("--space"));
+    out += "  the changes are on branch " + info.branch + "; the main line changes when you merge it:\\n";
+    out += "    mirabase branch merge " + info.branch + " --message 'Sync x' --space " + flag("--space") + "\\n";
   }
+  writeFileSync(1, out);
   process.exit(0);
 }
 if (cmd === "branch" && rest[0] === "merge") {
@@ -158,12 +159,16 @@ if (cmd === "branch" && rest[0] === "diff") {
   // whose lines start with "+", "-", " " or "@" (one names a decoy path, which is not a change of the branch).
   const branch = rest[1];
   const b = join(remote, "branches", branch), base = join(remote, "bases", branch);
+  let out = "";
   for (const f of [...new Set([...files(b), ...files(base)])].sort()) {
     if (same(join(b, f), join(base, f))) continue;
     const change = !exists(join(base, f)) ? "added" : !exists(join(b, f)) ? "deleted" : "modified";
-    console.log(change + " /" + f);
-    console.log("--- /" + f + "\\n+++ /" + f + "\\n@@ -1 +1 @@\\n+added /decoy.md\\n");
+    out += change + " /" + f + "\\n";
+    out += "--- /" + f + "\\n+++ /" + f + "\\n@@ -1 +1 @@\\n+added /decoy.md\\n\\n";
   }
+  // Written at once, as every command here that prints to stdout: a large diff (about 100 KB for a thousand files) sent
+  // with console.log to a pipe that is read slowly loses its end at process.exit.
+  writeFileSync(1, out);
   process.exit(0);
 }
 if (cmd === "branch" && rest[0] === "abandon") { setState(rest[1], "abandoned"); process.exit(0); }
@@ -346,6 +351,24 @@ test("the script's output reaches a reader that is slower than the script, to th
   assert.match(lines[0], /^would mirror \d+ files/);
   assert.equal(lines.length - 1, Number(/^would mirror (\d+) files/.exec(lines[0])[1]), "every listed file arrives");
   assert.ok(result.stdout.includes(`/chapters/${String(count).padStart(5, "0")}_c.md`));
+});
+
+test("the stand-in CLI's branch diff reaches a reader that is slower than it, to the last change", () => {
+  // The mirror reads `branch diff` to learn what reached the branch; a diff cut short at the stand-in's exit would make
+  // it hold files back and merge the rest whole, so the tests above would fail by the speed of the machine.
+  makeRemote();
+  const count = 1500; // about 150 KB of diff, more than a pipe holds
+  for (let number = 1; number <= count; number += 1) {
+    mkdirSync(join(remote, "branches", "br_9", "chapters"), { recursive: true });
+    writeFileSync(join(remote, "branches", "br_9", "chapters", `${String(number).padStart(4, "0")}_c.md`), "x\n");
+  }
+  const result = spawnSync("/bin/sh", ["-c", '"$0" "$@" | { sleep 1; cat; }', join(cliDir, "mirabase"), "branch", "diff", "br_9", "--space", SPACE], {
+    env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, FAKE_REMOTE: remote, MIRABASE_STATE_DIR: join(remote, "state") },
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.split("\n").filter((line) => /^added \//.test(line)).length, count, "every change arrives");
 });
 
 test("mirror finds the book in InkOS 2.0's layout", async () => {

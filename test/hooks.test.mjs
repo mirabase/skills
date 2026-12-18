@@ -235,6 +235,12 @@ test("as Claude Code runs it, the hook returns at once and a detached process do
   for (let waited = 0; ingested().length === 0 && waited < 5_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(ingested().length, 1);
   assert.equal(JSON.parse(ingested()[0].body).session_id, "sess-bg");
+  // The worker still writes the cursor and drops its lock after the server answered: wait for it, or the next test's
+  // cleanup removes the folder while the worker writes into it (ENOTEMPTY).
+  const sessions = join(work, "data", "sessions");
+  const finished = () => existsSync(join(sessions, "sess-bg.json")) && !existsSync(join(sessions, "sess-bg.json.lock"));
+  for (let waited = 0; !finished() && waited < 5_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(finished(), "the worker moved the cursor and released its lock");
 });
 
 test("a save reaches the Space and the server that were configured", async () => {
