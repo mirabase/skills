@@ -502,6 +502,26 @@ test("a chapter InkOS deletes is deleted in the Space, and a file someone delete
   assert.equal(record()["/chapters/0002_北境.md"], undefined);
 });
 
+test("a deleted chapter merged out of a refused branch stays in the Space, and later mirrors leave it alone", async () => {
+  makeRemote();
+  const project = makeProject();
+  writeFileSync(join(project.book, "chapters/0002_北境.md"), "# 第二章 北境\n");
+  assert.equal((await mirror(project, ["--merge", "--message", "ch 2 by InkOS"])).code, 0);
+  // InkOS deletes the chapter; the deletion is refused for review, so the skill merges every other path with the
+  // record last: main keeps the chapter, and the record no longer lists it.
+  renameSync(join(project.book, "chapters/0002_北境.md"), join(project.book, "chapters/.trash/0002_北境.md"));
+  const kept = JSON.parse(main(RECORD));
+  delete kept.files["/chapters/0002_北境.md"];
+  changeInSpace(RECORD, `${JSON.stringify(kept, null, 2)}\n`);
+  writeFileSync(join(project.book, "chapters/0003_c.md"), "# 第三章\n");
+  const result = await mirror(project, ["--merge", "--message", "ch 3 by InkOS"]);
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.equal(main("chapters/0002_北境.md"), "# 第二章 北境\n", "the chapter stays until the Space's owner deletes it");
+  assert.ok(!result.stdout.includes("0002_北境"), "neither deleted nor reported as held back");
+  assert.equal(record()["/chapters/0002_北境.md"], undefined);
+  assert.equal(main("chapters/0003_c.md"), "# 第三章\n");
+});
+
 test("the record in the Space cannot point the mirror at files outside the book", async () => {
   makeRemote();
   const project = makeProject();
