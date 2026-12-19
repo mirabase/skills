@@ -15,7 +15,7 @@ Tools that only understand a local folder (compilers, test runners, editors) can
 command -v mirabase && mirabase help
 ```
 
-The CLI is on npm for macOS and Linux (x64 and arm64): `npm install -g @mirabase/cli` installs it with the binary for the platform, and it runs as `mirabase`. There is no Windows build. If it is not on `PATH`, tell the user that command and install it only if they agree; never download a binary from anywhere else, and use the fallbacks below until it is installed. It reads `MIRABASE_API_KEY` (required), `MIRABASE_API_URL`, `MIRABASE_SPACE` and `MIRABASE_STATE_DIR` from the environment; never pass the key on the command line.
+The CLI is for macOS and Linux (x64 and arm64) and runs as `mirabase`. Each release publishes it on npm (`npm install -g @mirabase/cli` installs it with the binary for the platform), in Homebrew (`brew tap mirabase/tap && brew trust --tap mirabase/tap && brew install mirabase/tap/mirabase`) and as archives on the [GitHub release](https://github.com/mirabase/mirabase/releases), checked against `mirabase_<version>_SHA256SUMS`. There is no Windows build; on Windows it runs in WSL 2 (the Linux build). If it is not on `PATH`, tell the user one of those commands and install it only if they agree; never download a binary from anywhere else, and use the fallbacks below until it is installed. It reads `MIRABASE_API_KEY` (required), `MIRABASE_API_URL`, `MIRABASE_SPACE` and `MIRABASE_STATE_DIR` from the environment; never pass the key on the command line.
 
 | Situation | Command |
 | --- | --- |
