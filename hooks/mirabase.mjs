@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 import { captureAllowed, consentCommand, pendingTask, redactSecrets, sendTask } from "./experience.mjs";
 import * as team from "./team.mjs";
 
-export const VERSION = "0.11.4";
+export const VERSION = "0.11.8";
 const MEMORY_PATH = "/.mirabase/memory/MEMORY.md";
 /** The service takes 1000 messages and 2,000,000 characters a batch; stay well inside both. */
 const BATCH_MESSAGES = 200;
