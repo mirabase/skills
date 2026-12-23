@@ -1051,8 +1051,7 @@
       "write": "product",
       "behaviour": "save",
       "step": 3,
-      "why": "The folder of the file counts, not that of the session",
-      "not_yet": "Session start knows the folder of the session only, not that of another file."
+      "why": "The folder of the file counts, not that of the session: the plugin says so after the first edit there"
     },
     {
       "id": "space-72",

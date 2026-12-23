@@ -212,7 +212,7 @@ test("in every case for the plugin, session start tells the agent what it needs 
     assert.ok(text.length + block.length < 4_200, `${c.id}: ${text.length + block.length}`);
     if (spaces.length > 1) assert.ok(text.includes(READ_RULE), c.id);
     if (!canWrite) assert.doesNotMatch(text, /Where a save goes/u, c.id);
-    if (c.step === 3) assert.ok(text.includes(`joined "${given[c.write].name}" (space_id col_${c.write},`), `${c.id}: ${text}`);
+    if (c.step === 3 && tied === c.write) assert.ok(text.includes(`joined "${given[c.write].name}" (space_id col_${c.write},`), `${c.id}: ${text}`);
     if (c.step === 4) assert.ok(block.includes(`purpose: "${given[c.write].purpose}"`) && !text.includes("skip (4)"), c.id);
     if (c.step === 1 || c.step === 2) assert.ok(block.includes(`(space_id col_${c.write})`), c.id);
     if (c.step === 5) assert.match(text, /own Space is "Amy" \(space_id col_own, only you\)/u, c.id);
@@ -265,6 +265,16 @@ test("join --no, then no session asks again; status says where things go and who
     assert.match(status.stdout, /reads: all 3 Spaces this key reaches, "Acme Design" \(2 members\) first\nsaves: what is for the team to "Acme Design" \(2 members\); what is private or unclear: "Amy" \(only you\)/u, status.stdout);
     const session = await node(work_, [HOOK, "session-start", "--via", "settings"], {}, { session_id: "r2", cwd: work_ });
     assert.match(session.stdout, /this folder joined "Acme Design" \(space_id col_design, 2 members\)/u);
+
+    // A file of a folder that joined another Space: said after the first edit there, once.
+    const flows = folder("flows");
+    const bo = await node(flows, [CLI, "join", "--key-file", keyFile, "--space", "Bo", "--no-codex"]);
+    assert.match(bo.stdout, /in "Bo"/u, bo.stderr);
+    const edited = (file) => node(work_, [HOOK, "post-tool", "--via", "settings"], {}, { session_id: "r2", cwd: work_, hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: file } });
+    assert.equal((await edited(join(work_, "a.md"))).stdout, "");
+    assert.match((await edited(join(flows, "a.md"))).stdout, /a\.md joined \\"Bo\\" \(space_id col_bo\), not this session's Space\. For a save about that folder's work, \(3\) means that Space\./u);
+    assert.equal((await edited(join(flows, "b.md"))).stdout, "");
+    assert.equal((await edited(join(folder("elsewhere"), "a.md"))).stdout, "");
     assert.match(session.stdout, /<mirabase-space-content>[\s\S]*## The Spaces this key reaches\n\n- "Acme Design"/u);
 
     // Another worktree of a joined repository uses the same Space.

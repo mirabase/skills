@@ -10,10 +10,10 @@
 // Names and purposes of Spaces are written by their members. In a sentence of the plugin a name is quoted and cut; the
 // list with purposes goes into the block of untrusted data.
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { findSpace, isOwn, nameOf } from "./spaces.mjs";
-import { oneLine, readPrivateJson, suggestion, teamHome, writePrivateJson } from "./team.mjs";
+import { editedPaths, loadState, oneLine, readPrivateJson, saveState, suggestion, teamHome, trustedAgent, writePrivateJson } from "./team.mjs";
 
 /** The same words as in the skills, codex/AGENTS.md and the README (a test compares them). */
 export const READ_RULE = "To search, name no Space: all of the user's Spaces are read. If the user named one, start there; if it has nothing, look in the others and say so. To open, list or change something, pass the space_id of the result. Say which Space an answer comes from.";
@@ -84,6 +84,26 @@ export function spaceListBlock(config, place, cwd) {
   });
   const more = place.spaces.length - rows.length;
   return `## The Spaces this key reaches\n\n${rows.join("\n")}${more > 0 ? `\n- and ${more} more` : ""}`;
+}
+
+/**
+ * After an edit in a folder that joined another Space than the session's folder: which one, once per folder and session,
+ * or "". Session start knows the session's folder only. Read from this computer's record of joined folders, no request.
+ */
+export function otherFolderNote(config, input, env = process.env) {
+  if (config.team === undefined || typeof input.session_id !== "string") return "";
+  const base = typeof input.cwd === "string" && input.cwd !== "" ? input.cwd : config.team.root;
+  const state = loadState(config, input.session_id);
+  const notes = [];
+  for (const path of editedPaths(input)) {
+    const found = trustedAgent(dirname(isAbsolute(path) ? path : resolve(base, path)), env);
+    if (found === undefined || found.untrusted || found.record.space === config.team.space || state.folders.includes(found.root)) continue;
+    state.folders.push(found.root);
+    const { space, space_name: name } = found.record;
+    notes.push(`Mirabase plugin: the folder of ${oneLine(path, 200)} joined ${typeof name === "string" && name !== "" ? `${nameOf({ id: space, name })} (space_id ${oneLine(space, 80)})` : `the Space ${oneLine(space, 80)}`}, not this session's Space. For a save about that folder's work, (3) means that Space.`);
+  }
+  if (notes.length > 0) saveState(config, input.session_id, state);
+  return notes.join("\n");
 }
 
 /** Like findSpace, for what a person typed: the Spaces it can mean. A part of a name counts when no whole one fits. */

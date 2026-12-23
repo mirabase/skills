@@ -36,7 +36,7 @@ import { fileURLToPath } from "node:url";
 
 import { captureAllowed, consentCommand, pendingTask, redactSecrets, sendTask } from "./experience.mjs";
 import { checkNews, EDIT_EVERY_MS, forgetNews, startNews } from "./news.mjs";
-import { openSuggestion, routingLines, spaceListBlock, suggestionNote } from "./routing.mjs";
+import { openSuggestion, otherFolderNote, routingLines, spaceListBlock, suggestionNote } from "./routing.mjs";
 import { captureLine, everydayRule, placeOf } from "./spaces.mjs";
 import * as team from "./team.mjs";
 
@@ -949,12 +949,17 @@ async function main(event, args, preset) {
   }
   if (event === "post-tool") {
     let news = "";
+    let folder = "";
     try {
-      if (config.team && config.apiKey !== "" && config.apiProblem === undefined) await team.afterEdit(config, input);
+      if (config.team && config.apiKey !== "" && config.apiProblem === undefined) {
+        await team.afterEdit(config, input);
+        folder = otherFolderNote(config, input);
+      }
       if (!refusedInSession(config, session.sessionId)) news = await checkNews(config, session.sessionId, { everyMs: EDIT_EVERY_MS });
     } finally {
-      if (news === "") codexAck();
-      else answer(host, "PostToolUse", news);
+      const text = [folder, news].filter(Boolean).join("\n");
+      if (text === "") codexAck();
+      else answer(host, "PostToolUse", text);
     }
     return;
   }

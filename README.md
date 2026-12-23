@@ -145,7 +145,7 @@ or, from a shell, `node /path/to/skills/bin/mirabase-team.mjs join --key-file ~/
 
 1. The Space you name.
 2. For a change, the Space the item is already in.
-3. The Space this folder joined.
+3. The Space this folder joined. For a file in another folder, the Space that folder joined: the agent is told after its first edit there.
 4. In a folder that joined none and is not a repository: the one shared Space whose description fits, for content of your team. Write one sentence into each Space's description, such as "Final screens, brand and icons"; a Space without one is never chosen this way.
 5. Your own Space. Colleagues do not see it, so the agent says that and offers the Space that fits best.
 
@@ -282,7 +282,7 @@ node evals/run.mjs
 
 - **Triggers** (`evals/triggers.json`): 133 realistic requests in English and Chinese, each with the skill that should load (or none). A lexical router that sees only skill names and descriptions, as an agent does before loading a skill, scores them. It is a heuristic: it catches descriptions that are too alike or that miss the words people use, but it does not prove how a model routes.
 - **Everyday requests** (`evals/everyday.json`): 42 things people say without naming Mirabase ("那就定了…", "who owns this?"), half of them held back from tuning. The word-overlap router finds 6 of the 34 that should load a skill (none before 2026-12-24) and leaves 4 of the 8 others alone, as before. Most of them share no word with any description, so the plugin also gives the rule at session start; how a model acts on it has not been measured.
-- **Which Space** (`evals/space-cases.json`): 77 situations in English and Chinese with the Space to read, the Space to write, and when to ask or not save. The tests check the set and that session start gives the agent what each plugin case needs. Whether a model then follows the order has not been measured. Three cases name something the plugin does not do yet (`not_yet`).
+- **Which Space** (`evals/space-cases.json`): 77 situations in English and Chinese with the Space to read, the Space to write, and when to ask or not save. The tests check the set and that session start gives the agent what each plugin case needs. Whether a model then follows the order has not been measured. Two cases name something the plugin does not do yet (`not_yet`).
 - **Overlap**: pairwise similarity of the descriptions, and example phrases shared by two skills.
 - **Static checks**: every `mira.*` tool and every REST route a skill names exists in the developer MCP catalog or the public spec (`evals/catalog.json`). That file is a snapshot, rebuilt with `node evals/run.mjs --refresh-catalog` from a checkout of [mirabase/mirabase](https://github.com/mirabase/mirabase): the folder in `MIRABASE_CHECKOUT`, or `../mirabase` next to this repository. The tests compare the snapshot with that checkout, and skip the comparison in a clone without one.
 - **Behaviour** (`evals/behaviour.json`): 24 scripted scenarios with the calls an agent should make, the calls it must not make, and the calls that must wait for the user's confirmation. Offline, each expected call is checked against the catalog and against the skills the scenario relies on.

@@ -808,6 +808,8 @@ export function loadState(config, sid) {
     // `alone`: nobody else is in this Space, so there is nobody to warn.
     alone: Boolean(state.alone), aloneAt: typeof state.aloneAt === "number" ? state.aloneAt : 0, overlaps: Array.isArray(state.overlaps) ? state.overlaps : [],
     overlapAt: typeof state.overlapAt === "number" ? state.overlapAt : 0,
+    // `folders`: folders of another Space the agent was told about (routing.mjs).
+    folders: Array.isArray(state.folders) ? state.folders : [],
   };
 }
 export const saveState = (config, sid, state) => writeAtomic(stateFile(config, sid), state);
