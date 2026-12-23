@@ -17,7 +17,8 @@
 //   active or recent lease stops the first such edit with a reason (MIRABASE_LEASE `once`, the default), and the edit is
 //   let through when the agent tries again after telling the user;
 // - on stop, before compaction and at the end: a handoff file `/handoffs/<instance>/<date>-<session>.md`, created with
-//   `If-None-Match: *`, then always replaced with `If-Match`, retried once after a 412.
+//   `If-None-Match: *`, then always replaced with `If-Match`, retried once after a 412. A person's names the files they
+//   edited and nothing they said, unless nobody else reads the Space.
 //
 // Rules: a failure never stops the session, and an engine that does not answer is given up on for the rest of the hook
 // (and for a minute of edits); the key goes only into the Authorization header; text read from the Space is cleaned with
@@ -1022,8 +1023,11 @@ export function rememberTask(config, sid, text) {
   if (task !== "") saveHandoff(config, sid, { ...saved, task: clip(task, TASK_CHARS) });
 }
 
-/** The handoff: built from the task, the last reply, the files edited and git status, without a model; credentials masked. */
-export function handoffMarkdown(config, sid, state, saved, { draft = false, ended = false } = {}) {
+/**
+ * The handoff: built from the task, the last reply, the files edited and git status, without a model; credentials
+ * masked. `filesOnly` leaves out everything that was said: the task, the plan and the last reply.
+ */
+export function handoffMarkdown(config, sid, state, saved, { draft = false, ended = false, filesOnly = false } = {}) {
   const team = config.team;
   const g = gitInfo(team.root);
   const touched = Object.entries(state.touched)
@@ -1057,13 +1061,9 @@ export function handoffMarkdown(config, sid, state, saved, { draft = false, ende
     "---",
     // The first prompt is quoted for whoever picks the work up. Limits in it ("only steps 1 and 2, then stop") were
     // that session's: said here, so a successor does not take them as its own.
-    "## Open items",
-    ...steps,
-    "",
-    ...(task ? ["## Task", "The first prompt of that session, quoted. Limits in it (such as stopping after some steps) applied to that session, not to you.", "", quoted, ""] : []),
-    "## Last note",
-    last ? clip(last, 1_200) : "(this session left no note)",
-    "",
+    ...(filesOnly ? [] : ["## Open items", ...steps, ""]),
+    ...(task && !filesOnly ? ["## Task", "The first prompt of that session, quoted. Limits in it (such as stopping after some steps) applied to that session, not to you.", "", quoted, ""] : []),
+    ...(filesOnly ? [] : ["## Last note", last ? clip(last, 1_200) : "(this session left no note)", ""]),
     "## Files edited",
     touched.length ? touched.join("\n") : "(none)",
     "",
@@ -1084,11 +1084,15 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
     const saved = loadHandoff(config, sid);
     // A person's session writes at most every ten minutes; what is newer goes with the compaction or the end.
     if (team.person !== undefined && !draft && !ended && saved.path !== undefined && Date.now() - (saved.writtenAt ?? 0) < HANDOFF_EVERY_MS) return { skipped: true, path: saved.path, status: 0, conflicts: 0 };
-    // A person's question that changed no file is theirs: its first request and reply are not put in front of the others.
-    if (team.person !== undefined && !state.alone && saved.path === undefined && Object.keys(state.touched).length === 0 && Object.keys(state.leases).length === 0) return { skipped: true, status: 0, conflicts: 0 };
-    // A session that edited nothing and said nothing (it failed to start, or only answered a question) leaves no handoff.
-    if (saved.path === undefined && Object.keys(state.touched).length === 0 && !String(saved.lastMessage ?? "").trim()) return { skipped: true, status: 0, conflicts: 0 };
-    const body = handoffMarkdown(config, sid, state, saved, { draft, ended });
+    // What a person asked and was answered can be private, whichever folder it was said in: where others can read the
+    // Space, their note names the files they edited and nothing they said. Unknown readers count as others.
+    const filesOnly = team.person !== undefined && state.alone !== true;
+    const edited = Object.keys(state.touched).length > 0;
+    // A person's question that changed no file leaves no note for the others.
+    if (filesOnly && saved.path === undefined && !edited && Object.keys(state.leases).length === 0) return { skipped: true, status: 0, conflicts: 0 };
+    // A session that edited nothing and said nothing (it failed to start) leaves no handoff.
+    if (saved.path === undefined && !edited && !String(saved.lastMessage ?? "").trim()) return { skipped: true, status: 0, conflicts: 0 };
+    const body = handoffMarkdown(config, sid, state, saved, { draft, ended, filesOnly });
     const digest = createHash("sha256").update(body.replace(/^updated_at: .*$/mu, "")).digest("hex");
     if (saved.digest === digest && !ended) return { skipped: true, path: saved.path, status: 0, conflicts: 0 };
     const date = new Date().toLocaleDateString("sv-SE");
@@ -1557,7 +1561,9 @@ const byModified = (a, b) => String(b.modified_at ?? b.updated_at ?? "").localeC
 export function identityLine(config, sid, g = gitInfo(config.team.root)) {
   const team = config.team;
   const role = team.person === undefined ? ` (role ${team.role})` : "";
-  const handoff = team.handoffs ? ` The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.` : "";
+  const handoff = !team.handoffs ? "" : team.person === undefined
+    ? ` The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.`
+    : ` The plugin notes the files you edited in /handoffs/${team.instance}/ when you stop.`;
   const rule = team.person === undefined ? "" : " Read and write there unless the user names another Space: pass its id as space_id to every mira.* tool.";
   return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}, session ${shortSession(sid)}, branch ${g.branch || "-"}.${rule}${handoff}`;
 }

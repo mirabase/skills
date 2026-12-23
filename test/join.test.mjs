@@ -119,7 +119,7 @@ test("one command turns an empty home into a connected checkout", async () => {
   const joined = await joinIt(amy, "--key-file", file);
   assert.equal(joined.code, 0, joined.stderr);
   assert.match(joined.stdout, /^Joined: you are amy \(amy@[0-9a-f]{4}\.web\) in "Design", 6 members\. On in this folder: shared memory, what others change, a warning when two people edit one file\.\n/u);
-  assert.match(joined.stdout, /Members can see your name here, the files you edit, and, for a session that changed files, a note with/u);
+  assert.match(joined.stdout, /Members can see your name here, the files you edit, and, for a session that edited files, a note naming those files\..*What you ask and what is answered is not shared\./u);
 
   const stored = join(amy.home, ".config", "mirabase", "team", DESIGN, "member.env");
   assert.equal(statSync(stored).mode & 0o777, 0o600);
@@ -429,6 +429,51 @@ test("on Windows, where files have no modes, the key file is still read", async 
   } finally {
     Object.defineProperty(process, "platform", real);
   }
+});
+
+test("a person's note in a shared Space names files, and nothing that was said", async () => {
+  const amy = { home: join(work, "amy"), dir: join(work, "amy", "code", "web") };
+  const bo = { home: join(work, "bo"), dir: join(work, "bo", "code", "web") };
+  const notes = (session) => [...fake.spaces.get(DESIGN).files.keys()].filter((p) => p.startsWith("/handoffs/") && p.includes(session)).map((p) => fake.read(DESIGN, p).text);
+
+  // A question only: no note at all.
+  const asked = { session_id: "privASK1" };
+  const secret = { last_assistant_message: "Your notes say you earn quite-a-lot. Next step: call the doctor-now." };
+  await hook(amy, "session-start", { ...asked, source: "startup" });
+  await hook(amy, "user-prompt", { ...asked, prompt: "How do I ask for a pay-rise?" });
+  for (const event of ["stop", "pre-compact", "session-end"]) await hook(amy, event, { ...asked, ...secret });
+  assert.deepEqual(notes("privASK1"), []);
+
+  // The same with one file edited: the note names the file.
+  const mixed = { session_id: "privMIX1" };
+  await hook(amy, "session-start", { ...mixed, source: "startup" });
+  await hook(amy, "user-prompt", { ...mixed, prompt: "How do I ask for a pay-rise?" });
+  await hook(amy, "post-tool", { ...edit(amy, "README.md", mixed), hook_event_name: "PostToolUse" });
+  const transcript = join(amy.home, "plan.jsonl");
+  writeFileSync(transcript, `${JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "TodoWrite", input: { todos: [{ content: "Prepare the pay-rise talk", status: "pending" }] } }] } })}\n`);
+  for (const event of ["stop", "session-end"]) await hook(amy, event, { ...mixed, ...secret, transcript_path: transcript });
+  const [note, ...more] = notes("privMIX1");
+  assert.equal(more.length, 0);
+  assert.match(note, /## Files edited\n- README\.md \(edited 1 time\)/u);
+  assert.match(note, /state: ended/u);
+  assert.doesNotMatch(note, /## (Task|Open items|Last note)/u);
+
+  // Nothing of it in what a colleague is shown, or in anything stored in the Space by these two sessions.
+  const start = await hook(bo, "session-start", { session_id: "privBO01", source: "startup" });
+  assert.match(start.stdout, /Other agents' recent handoffs[\s\S]*README\.md/u);
+  for (const words of [note, start.stdout]) assert.doesNotMatch(words, /pay-rise|quite-a-lot|doctor-now/u);
+});
+
+test("a person alone in a Space keeps the full note", async () => {
+  const tom = { home: join(work, "tom"), dir: join(work, "tom", "code", "web") };
+  // Amy joined it in a test above.
+  fake.spaces.get(WRITING).members.delete("prn_amy");
+  const own = { session_id: "aloneT01" };
+  await hook(tom, "session-start", { ...own, source: "startup" });
+  await hook(tom, "user-prompt", { ...own, prompt: "Fix the header." });
+  await hook(tom, "stop", { ...own, last_assistant_message: "Half done.\nNext step: the footer." });
+  const path = [...fake.spaces.get(WRITING).files.keys()].find((p) => p.includes("aloneT01"));
+  assert.match(fake.read(WRITING, path).text, /## Open items\nNext step: the footer\.[\s\S]*> Fix the header\./u);
 });
 
 test("Codex files are written when Codex is on the computer, unless refused", async () => {
