@@ -43,6 +43,7 @@ const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Shell tools: Claude Code's Bash, and the names Codex has used for its shell tool. */
 const SHELL_TOOL = /^(Bash|shell|local_shell|exec_command|unified_exec|container\.exec)$/u;
 const LEASE_RECHECK_MS = 5 * 60_000;
+const ALONE_RECHECK_MS = 5 * 60_000;
 /** A lease is renewed only when less than this is left of it: a write a minute per file used up a team's monthly writes. */
 const LEASE_RENEW_MS = 5 * 60_000;
 const HANDOFF_EVERY_MS = 10 * 60_000;
@@ -63,7 +64,8 @@ const FEATURE_TTL_MS = 60 * 60_000;
 export const WORKSPACE_ENV = ["CONDUCTOR_WORKSPACE_NAME", "ORCA_WORKSPACE_NAME", "PARADEV_WORKSPACE_NAME", "SUPERSET_WORKSPACE_NAME", "EMDASH_TASK_NAME", "WM_HANDLE", "CCMANAGER_WORKTREE_BRANCH"];
 const INSTANCE_SHAPE = /^[A-Za-z0-9._@-]{1,100}$/u;
 /** The shapes a lease written by another session must have to be shown; anything else is dropped. */
-const BRANCH_SHAPE = /^[A-Za-z0-9._/-]{1,100}$/u;
+/** A branch may have letters of any script and `#`, `+`, `@`; never a space, a quote or a bracket. */
+const BRANCH_SHAPE = /^[\p{L}\p{M}\p{N}._/@#+=,-]{1,100}$/u;
 const SESSION_SHAPE = /^[A-Za-z0-9]{1,16}$/u;
 const CHECKOUT_SHAPE = /^[0-9a-f]{12}$/u;
 const LEASE_PATH_CHARS = 300;
@@ -215,6 +217,8 @@ export function keyFileProblem(path) {
     return "the key file does not exist";
   }
   if (!st.isFile()) return "the key file is not a regular file";
+  // Windows has no such modes: every file reads as 666 there, and the user's folder is already private to them.
+  if (process.platform === "win32") return undefined;
   if ((st.mode & 0o077) !== 0) return `the key file's mode is ${(st.mode & 0o777).toString(8)}; it must be 600 (chmod 600 <file>)`;
   if (typeof process.getuid === "function" && st.uid !== process.getuid()) return "the key file belongs to another user";
   return undefined;
@@ -411,17 +415,24 @@ export function gitInfo(dir) {
 const SETUP_FILES = [".mirabase/", ".mcp.json", ".claude/settings.local.json", ".claude/settings.json", ".claude/", ".codex/", ".codex/config.toml", ".codex/hooks.json"];
 
 /**
- * Changed paths from `git status --porcelain`, whose lines start with a two-letter status: not trimmed, or the first path
- * loses a letter. The team's own setup files are left out when they are untracked (a tracked one that changed is work).
+ * Changed paths from `git status --porcelain -z`: paths as they are (without -z, git writes a Chinese name as numbers in
+ * quotes, which matches nothing), a rename as its new path. The team's own setup files are left out when they are untracked (a tracked one that changed is work).
  */
 export function gitStatusPaths(top, limit = 20) {
   let out = "";
   try {
-    out = execFileSync("git", ["status", "--porcelain"], { cwd: top, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000 });
+    out = execFileSync("git", ["status", "--porcelain", "-z"], { cwd: top, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000 });
   } catch {
     return [];
   }
-  return out.split("\n").filter((l) => l.length > 3)
+  const lines = [];
+  const parts = out.split("\0");
+  for (let i = 0; i < parts.length; i += 1) {
+    lines.push(parts[i]);
+    // The old path of a rename or a copy is a part of its own.
+    if (/^(?:[RC].|.[RC]) /u.test(parts[i])) i += 1;
+  }
+  return lines.filter((l) => l.length > 3)
     .filter((l) => !(l.slice(3).startsWith(".mirabase/") || (l.startsWith("??") && SETUP_FILES.includes(l.slice(3)))))
     .slice(0, limit).map((l) => l.slice(3));
 }
@@ -785,11 +796,12 @@ export function loadState(config, sid) {
     leases: state.leases ?? {}, touched: state.touched ?? {}, prompted: Boolean(state.prompted), packIds: state.packIds ?? [],
     warned: state.warned ?? {}, unreachableUntil: typeof state.unreachableUntil === "number" ? state.unreachableUntil : 0,
     // `missedTold`: the user was told that edits are not being compared; cleared when a check gets an answer again.
-    missedTold: Boolean(state.missedTold),
+    // `unanswered`: the HTTP status the user was told about when the Space refused a check.
+    missedTold: Boolean(state.missedTold), unanswered: typeof state.unanswered === "number" ? state.unanswered : 0,
     // `refused`: lease files the Space did not let this session write; `refusedTold`: the user was told once.
     refused: state.refused ?? {}, refusedTold: Boolean(state.refusedTold),
     // `alone`: nobody else is in this Space, so there is nobody to warn.
-    alone: Boolean(state.alone), overlaps: Array.isArray(state.overlaps) ? state.overlaps : [],
+    alone: Boolean(state.alone), aloneAt: typeof state.aloneAt === "number" ? state.aloneAt : 0, overlaps: Array.isArray(state.overlaps) ? state.overlaps : [],
     overlapAt: typeof state.overlapAt === "number" ? state.overlapAt : 0,
   };
 }
@@ -1053,6 +1065,8 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
     const saved = loadHandoff(config, sid);
     // A person's session writes at most every ten minutes; what is newer goes with the compaction or the end.
     if (team.person !== undefined && !draft && !ended && saved.path !== undefined && Date.now() - (saved.writtenAt ?? 0) < HANDOFF_EVERY_MS) return { skipped: true, path: saved.path, status: 0, conflicts: 0 };
+    // A person's question that changed no file is theirs: its first request and reply are not put in front of the others.
+    if (team.person !== undefined && !state.alone && saved.path === undefined && Object.keys(state.touched).length === 0 && Object.keys(state.leases).length === 0) return { skipped: true, status: 0, conflicts: 0 };
     // A session that edited nothing and said nothing (it failed to start, or only answered a question) leaves no handoff.
     if (saved.path === undefined && Object.keys(state.touched).length === 0 && !String(saved.lastMessage ?? "").trim()) return { skipped: true, status: 0, conflicts: 0 };
     const body = handoffMarkdown(config, sid, state, saved, { draft, ended });
@@ -1173,8 +1187,9 @@ async function listTree(config, dir, { recursive = false, pages = LIST_PAGES } =
     const q = `tree?path=${encodeURIComponent(dir)}${recursive ? "&recursive=true" : ""}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     const result = await request(config, "GET", spacePath(config, q));
     if (result.status === 404 && page === 0) return { ok: true, data };
-    if (!result.ok) return { ok: page > 0, data, status: result.status };
-    data.push(...(Array.isArray(result.json?.data) ? result.json.data : []));
+    // An answer without a list came from something in between, such as the sign-in page of a network.
+    if (!result.ok || !Array.isArray(result.json?.data)) return { ok: page > 0, data, status: result.status };
+    data.push(...result.json.data);
     cursor = result.json?.next_cursor;
     if (!cursor) break;
   }
@@ -1185,7 +1200,10 @@ async function listTree(config, dir, { recursive = false, pages = LIST_PAGES } =
 async function folderLeases(config, dir, counters) {
   const listed = await listTree(config, dir);
   counters.requests += 1;
-  if (!listed.ok) return undefined;
+  if (!listed.ok) {
+    if (listed.status > 0) counters.failed = listed.status;
+    return undefined;
+  }
   const window = Math.max(config.team.recentMinutes, config.team.leaseMinutes);
   const nodes = listed.data.filter((n) => n.kind === "file" && typeof n.path === "string" && n.path.startsWith(`${dir}/`));
   const recent = nodes.filter((n) => !isTime(n.modified_at ?? n.updated_at) || minutesAgo(n.modified_at ?? n.updated_at) <= window).slice(0, 6);
@@ -1248,7 +1266,7 @@ async function checkLease(config, sid, g, rel, state, counters, { checkOnly = fa
     if (result.status === 403) {
       counters.blocked = true;
       state.refused[own] = Date.now();
-    }
+    } else if (result.status > 0) counters.failed = result.status;
     return undefined;
   }
   return undefined;
@@ -1266,6 +1284,26 @@ function leaseText(conflicts, mode, host) {
   if (mode === "ask") return `${facts} The user is asked whether to go on.`;
   return `${facts} The change was stopped before anything was written. Tell the user which file and which session, and ask whether to go on. Only if the user agrees, run the same ${host === "codex" ? "change" : "tool call"} again, unchanged: only that is let through, and any other change to this file is stopped again. Do not work around this with another tool.`;
 }
+
+/**
+ * Whether nobody else is in the Space. Session start says so; a person who invites the others while a session is open
+ * would otherwise get no warning until the next one, so it is asked again every few minutes.
+ */
+async function stillAlone(config, sid, state) {
+  if (!state.alone) return false;
+  if (Date.now() - state.aloneAt < ALONE_RECHECK_MS) return true;
+  const members = await request(config, "GET", spacePath(config, "members?limit=2"), { timeoutMs: 1_500 });
+  state.alone = !(members.ok && Array.isArray(members.json?.data) && members.json.data.length > 1);
+  state.aloneAt = Date.now();
+  saveState(config, sid, { ...loadState(config, sid), alone: state.alone, aloneAt: state.aloneAt });
+  return state.alone;
+}
+
+/** Said once when the Space answered a check with an error: a revoked key, a rate limit, a server error. */
+const failedCheck = (rel, status) => {
+  const why = status < 300 ? "the answer did not come from Mirabase; is a network sign-in page open?" : status === 409 ? "the Space was busy" : status === 401 ? "your key is no longer accepted" : status === 403 || status === 404 ? "you may no longer have access to the Space" : status === 429 ? "too many requests at once" : "the server had an error";
+  return `Mirabase could not finish its check of ${oneLine(rel, 120)} (HTTP ${status}: ${why}). The edit was not stopped. Until this passes you may not be warned about other people's edits, nor they about yours.`;
+};
 
 /** Said once per outage: without it a user believes a colleague's edit would still be noticed. */
 const missedCheck = (rel) => `Mirabase did not answer in time, so ${oneLine(rel, 120)} was not compared with what others are editing. The edit was not stopped. The next edits are checked again as soon as it answers.`;
@@ -1289,7 +1327,7 @@ export async function beforeEdit(config, input) {
   const targets = toolTargets(input, base);
   if (targets.write.length + targets.discard.length + targets.discardAll.length === 0) return undefined;
   const state = loadState(config, sid);
-  if (state.alone || state.unreachableUntil > Date.now()) return undefined;
+  if (state.unreachableUntil > Date.now() || (await stillAlone(config, sid, state))) return undefined;
   const g = gitInfo(config.team.root);
   const relOf = (p) => repoRelative(g.top, isAbsolute(p) ? p : resolve(base, p));
   const writes = [...new Set(targets.write.map(relOf).filter(Boolean))];
@@ -1328,6 +1366,9 @@ export async function beforeEdit(config, input) {
     state.unreachableUntil = Date.now() + backoff(config);
     state.missedTold = true;
   } else if (counters.requests > 0) state.missedTold = false;
+  const failed = !config.down && counters.failed !== undefined && state.unanswered !== counters.failed ? failedCheck(checks[0].rel, counters.failed) : "";
+  if (counters.failed !== undefined) state.unanswered = counters.failed;
+  else if (!config.down && counters.requests > 0) state.unanswered = 0;
   if (mode === "once" || mode === "warn") {
     for (const c of conflicts) {
       const key = leaseDir(leaseScope(g.branch, g.checkout), c.rel);
@@ -1337,10 +1378,10 @@ export async function beforeEdit(config, input) {
   }
   const refused = counters.blocked && !state.refusedTold ? REFUSED_CLAIM : "";
   if (refused !== "") state.refusedTold = true;
-  const unseen = [refused, missed].filter(Boolean).join(" ");
+  const unseen = [refused, missed, failed].filter(Boolean).join(" ");
   saveState(config, sid, state);
   const me = shortSession(sid);
-  metric(config, { event: "pre-tool", host: config.team.host, session: me, instance: config.team.instance, tool: targets.shell ? "shell" : "edit", paths: checks.length, ms: Date.now() - t0, requests: counters.requests, warned: conflicts.length > 0, conflicts412: counters.conflicts, lease_blocked_403: counters.blocked, unreachable: Boolean(config.down), mode });
+  metric(config, { event: "pre-tool", host: config.team.host, session: me, instance: config.team.instance, tool: targets.shell ? "shell" : "edit", paths: checks.length, ms: Date.now() - t0, requests: counters.requests, warned: conflicts.length > 0, conflicts412: counters.conflicts, lease_blocked_403: counters.blocked, unreachable: Boolean(config.down), ...(counters.failed === undefined ? {} : { failed: counters.failed }), mode });
   if (counters.blocked) teamNote(config, `lease write refused (403) session=${me}`);
   if (conflicts.length === 0) {
     return unseen === "" ? undefined : { systemMessage: unseen };
@@ -1365,7 +1406,7 @@ export async function afterEdit(config, input) {
   const offline = state.unreachableUntil > Date.now();
   const scope = leaseScope(g.branch, g.checkout);
   for (const p of paths.slice(0, 5)) {
-    const rel = repoRelative(g.top, isAbsolute(p) ? p : resolve(typeof input.cwd === "string" ? input.cwd : config.team.root, p));
+    const rel = repoRelative(g.top || config.team.root, isAbsolute(p) ? p : resolve(typeof input.cwd === "string" ? input.cwd : config.team.root, p));
     if (!rel) continue;
     state.touched[rel] = { edits: (state.touched[rel]?.edits ?? 0) + 1, at: nowIso() };
     const own = leaseFile(scope, rel, config.team.instance);
@@ -1391,7 +1432,7 @@ export async function overlapReport(config, sid) {
   const state = loadState(config, sid);
   if (state.alone || state.unreachableUntil > Date.now() || Date.now() - state.overlapAt < OVERLAP_EVERY_MS) return "";
   const g = gitInfo(config.team.root);
-  const dirty = g.top ? gitStatusPaths(g.top, OVERLAP_FILES).filter((p) => !p.endsWith("/") && !p.includes(" -> ")) : [];
+  const dirty = g.top ? gitStatusPaths(g.top, OVERLAP_FILES).filter((p) => !p.endsWith("/")) : [];
   if (dirty.length === 0) return "";
   const scope = leaseScope(g.branch, g.checkout);
   const me = shortSession(sid);
@@ -1493,7 +1534,7 @@ export async function teamStart(config, sid, whoPromise) {
     listTree(config, "/handoffs", { recursive: true }),
     listTree(config, "/leases", { recursive: true }),
     request(config, "GET", spacePath(config, "proposals?status=open&limit=5")),
-    request(config, "GET", fileUrl(config, "/.mirabase/memory/MEMORY.md", `&view=text&max_chars=${TEAM_MEMORY_CHARS}`)),
+    request(config, "GET", fileUrl(config, "/.mirabase/memory/MEMORY.md")),
     whoPromise,
     engineG2(config),
   ]);
@@ -1552,32 +1593,31 @@ export async function teamStart(config, sid, whoPromise) {
   }
   const props = (Array.isArray(proposals.json?.data) ? proposals.json.data : []).slice(0, 5)
     .map((p) => `- ${spaceText(String(p.path ?? p.entry_id ?? "?")).slice(0, 200)} (proposal ${spaceText(String(p.id ?? "?")).slice(0, 40)})`);
-  const remembered = memory.ok ? clip(spaceText(String(typeof memory.json?.text === "string" ? memory.json.text : memory.text ?? "")).trim(), TEAM_MEMORY_CHARS) : "";
+  const remembered = memory.ok ? clip(spaceText(String(memory.text ?? "")).trim(), TEAM_MEMORY_CHARS) : "";
 
   const blocks = [
     ...(leaseLines.length ? [`## Files other sessions on your checkout or branch are editing or just edited\n\n${leaseLines.join("\n")}\nTell the user before you change these files.`] : []),
     ...(mineText ? [`## Your last handoff (${spaceText(mine.path)})\n\n${mineText}`] : []),
+    ...(remembered ? [`## What Mirabase remembers\n\n${remembered}`] : []),
     ...(othersText.length ? [`## Other agents' recent handoffs\n\n${othersText.map((o) => (o.text ? `### ${spaceText(o.path)}\n${o.text}` : `- ${spaceText(o.path)} (read it with mira.files.read)`)).join("\n\n")}`] : []),
     ...(changes.length ? [`## Changed by others in the last 3 days\n\n${changes.join("\n")}`] : []),
     ...(elsewhere.length ? [`## Being edited on other branches or worktrees (for reference; merging handles these)\n\n${elsewhere.join("\n")}`] : []),
     ...(props.length ? [`## Open proposals\n\n${props.join("\n")}`] : []),
     ...(pack.text ? [`## Related context (Context Compiler, ${pack.tokens ?? "?"} tokens)\n\n${pack.text}`] : []),
-    ...(remembered ? [`## What Mirabase remembers\n\n${remembered}`] : []),
   ];
   return { identity, blocks, ms: Date.now() - t0, leaseWarnings: leaseLines.length, handoffs: (mine ? 1 : 0) + others.length, features, unreachable: Boolean(config.down) };
 }
 
-/** Joins blocks up to the host's limit; what does not fit is named, not cut mid-way. */
+/** Joins blocks up to the host's limit. A block that does not fit is left out and said so; shorter ones after it still go in. */
 export function fitBlocks(blocks, limit) {
+  const more = "[More did not fit in the session-start limit: read it with mira.files.read or mira.context.]";
   let body = "";
+  let left = false;
   for (const block of blocks) {
-    if (body.length + block.length + 2 > limit) {
-      body += `${body ? "\n\n" : ""}[More did not fit in the session-start limit: read it with mira.files.read or mira.context.]`;
-      break;
-    }
-    body += (body ? "\n\n" : "") + block;
+    if (body.length + block.length + 2 > limit - more.length - 2) left = true;
+    else body += (body ? "\n\n" : "") + block;
   }
-  return body;
+  return left ? `${body}${body ? "\n\n" : ""}${more}` : body;
 }
 
 // ---------- joining a checkout to a team ----------
@@ -1637,7 +1677,7 @@ if (target === "key") {
   let dir = resolve(at >= 0 ? args[at + 1] : process.cwd());
   try { dir = realpathSync(dir); } catch {}
   const home = process.env.MIRABASE_TEAM_HOME || join(homedir(), ".config", "mirabase", "team");
-  const privateFile = (p) => { try { const s = statSync(p); return s.isFile() && (s.mode & 0o077) === 0 && (typeof process.getuid !== "function" || s.uid === process.getuid()); } catch { return false; } };
+  const privateFile = (p) => { try { const s = statSync(p); return s.isFile() && (process.platform === "win32" || (s.mode & 0o077) === 0) && (typeof process.getuid !== "function" || s.uid === process.getuid()); } catch { return false; } };
   const fail = (m) => { process.stderr.write("mirabase-hook: " + m + "\\n"); process.exit(1); };
   const record = privateFile(join(home, "checkouts.json")) ? JSON.parse(readFileSync(join(home, "checkouts.json"), "utf8"))[dir] : undefined;
   if (!record || typeof record.key_file !== "string") fail("this checkout was not assigned on this machine; run mirabase-team assign");
@@ -1844,7 +1884,7 @@ export function inheritAssignment(cwd, env = process.env) {
   const common = git(top, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (!common) return undefined;
   const main = trustedAgent(dirname(common), env);
-  if (main === undefined || main.untrusted || main.root !== dirname(common) || main.agent.auto_assign_worktrees === false) return undefined;
+  if (main === undefined || main.untrusted || main.root !== resolve(dirname(common)) || main.agent.auto_assign_worktrees === false) return undefined;
   const parent = main.agent;
   const role = typeof parent.worktree_role === "string" && /^[a-z][a-z0-9_-]{0,31}$/u.test(parent.worktree_role) ? parent.worktree_role : "worker";
   // A worktree of a checkout a person joined is the same person's: their name and their key.
@@ -1880,7 +1920,7 @@ export function createWorktree(input, env = process.env) {
   if (name === "") throw new Error("WorktreeCreate gave no usable name");
   const common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (!common) throw new Error("not in a git repository");
-  const main = dirname(common);
+  const main = resolve(dirname(common));
   const path = join(main, ".claude", "worktrees", name);
   const branch = `worktree-${name}`;
   if (!existsSync(path)) {

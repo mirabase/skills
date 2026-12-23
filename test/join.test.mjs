@@ -3,13 +3,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { fallbackPersonName, gitInfo, leaseFile, leaseScope, shortPersonName, suggestedSpace, validLease } from "../hooks/team.mjs";
+import { fallbackPersonName, gitInfo, gitStatusPaths, keyFileProblem, leaseFile, leaseScope, shortPersonName, suggestedSpace, validLease } from "../hooks/team.mjs";
 import { createFakeMirabase } from "./team-fake-server.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -119,7 +119,7 @@ test("one command turns an empty home into a connected checkout", async () => {
   const joined = await joinIt(amy, "--key-file", file);
   assert.equal(joined.code, 0, joined.stderr);
   assert.match(joined.stdout, /^Joined: you are amy \(amy@[0-9a-f]{4}\.web\) in "Design", 6 members\. On in this folder: shared memory, what others change, a warning when two people edit one file\.\n/u);
-  assert.match(joined.stdout, /Members can see your name here, the files you edit, and a note per session/u);
+  assert.match(joined.stdout, /Members can see your name here, the files you edit, and, for a session that changed files, a note with/u);
 
   const stored = join(amy.home, ".config", "mirabase", "team", DESIGN, "member.env");
   assert.equal(statSync(stored).mode & 0o777, 0o600);
@@ -275,6 +275,130 @@ test("a session of ten edits to one file costs few writes", async () => {
   const writes = fake.log.slice(at).filter((l) => l.method === "PUT" || l.method === "POST");
   // One lease, one release, one handoff while working and one at the end.
   assert.ok(writes.length <= 5, writes.map((l) => `${l.method} ${l.path} ${l.query.path ?? ""}`).join("\n"));
+});
+
+test("a check the server refuses is said once per cause, and again after it worked", async () => {
+  const amy = { home: join(work, "amy"), dir: join(work, "amy", "code", "web") };
+  const mine = { session_id: "sessREFUSED" };
+  await hook(amy, "session-start", { ...mine, source: "startup" });
+  try {
+    for (const [status, why] of [[401, "your key is no longer accepted"], [429, "too many requests"], [500, "the server had an error"], [200, "the answer did not come from Mirabase"]]) {
+      fake.server.answerWith = status;
+      const first = answer(await hook(amy, "pre-tool", edit(amy, "refused.js", mine)));
+      assert.ok(first.systemMessage?.includes(`HTTP ${status}: ${why}`), JSON.stringify(first));
+      assert.equal(first.hookSpecificOutput, undefined, "the edit goes ahead");
+      assert.equal((await hook(amy, "pre-tool", edit(amy, "refused2.js", mine))).stdout, "", "said once");
+    }
+    fake.server.answerWith = undefined;
+    assert.equal((await hook(amy, "pre-tool", edit(amy, "refused3.js", mine))).stdout, "");
+    fake.server.answerWith = 500;
+    assert.match(answer(await hook(amy, "pre-tool", edit(amy, "refused4.js", mine))).systemMessage, /HTTP 500/u);
+  } finally {
+    fake.server.answerWith = undefined;
+  }
+});
+
+test("people who join while a session is open are noticed", async () => {
+  const tom = { home: join(work, "tom"), dir: join(work, "tom", "code", "web") };
+  const mine = { session_id: "sessALONE" };
+  await hook(tom, "session-start", { ...mine, source: "startup" });
+  const space = JSON.parse(readFileSync(join(tom.dir, ".mirabase", "agent.json"), "utf8")).space;
+  const leases = () => fake.log.filter((l) => l.method === "PUT" && l.query.path?.startsWith("/leases/")).length;
+  const before = leases();
+  await hook(tom, "pre-tool", edit(tom, "app.js", mine));
+  assert.equal(leases(), before, "alone: nothing is written");
+  fake.describe(space, { members: { prn_amy: { role: "editor" } } });
+  // Five minutes later.
+  const file = join(tom.home, "data", "team", "sessions", "sessALONE.json");
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), aloneAt: Date.now() - 6 * 60_000 }));
+  await hook(tom, "pre-tool", edit(tom, "app.js", mine));
+  assert.equal(leases(), before + 1);
+});
+
+test("a question that changed no file leaves no note for the others; a session that edited does", async () => {
+  const amy = { home: join(work, "amy"), dir: join(work, "amy", "code", "web") };
+  const notes = () => [...fake.spaces.get(DESIGN).files.keys()].filter((p) => p.startsWith("/handoffs/amy@")).length;
+  const before = notes();
+  const asked = { session_id: "ASKEDonly" };
+  await hook(amy, "user-prompt", { ...asked, prompt: "Between us: I am thinking about leaving the team." });
+  await hook(amy, "stop", { ...asked, last_assistant_message: "I keep that to myself." });
+  await hook(amy, "session-end", asked);
+  assert.equal(notes(), before);
+  assert.equal([...fake.spaces.get(DESIGN).files.values()].some((e) => e.versions.some((v) => v.bytes.includes("leaving the team"))), false);
+  const worked = { session_id: "WORKEDhere" };
+  await hook(amy, "post-tool", { ...edit(amy, "app.js", worked), hook_event_name: "PostToolUse" });
+  await hook(amy, "stop", { ...worked, last_assistant_message: "Changed the app." });
+  assert.equal(notes(), before + 1);
+});
+
+test("the team's memory is in the session start, before the notes of others", async () => {
+  const amy = { home: join(work, "amy"), dir: join(work, "amy", "code", "web") };
+  fake.put(DESIGN, "/.mirabase/memory/MEMORY.md", "# Memory\n\n- (decision) The launch date is 21 January\n");
+  fake.put(DESIGN, "/handoffs/zed@1111.web/2026-12-24-abcd1234.md", "## Open items\nzed's open item\n");
+  const text = (await hook(amy, "session-start", { session_id: "sessMEMORY", source: "startup" })).stdout;
+  assert.match(text, /## What Mirabase remembers\n\n# Memory\n\n- \(decision\) The launch date is 21 January/u);
+  assert.ok(text.indexOf("launch date is 21") < text.indexOf("zed's open item"));
+  assert.ok(text.length <= 9_000);
+});
+
+test("two people on a branch with a Chinese name, or with # and +, are warned too", async () => {
+  const [amy, bo] = ["amy", "bo"].map((name) => ({ home: join(work, name), dir: join(work, name, "code", "web") }));
+  for (const branch of ["功能/登录", "fix#12", "feat/a+b"]) {
+    for (const who of [amy, bo]) git(who.dir, "checkout", "-q", "-b", branch);
+    assert.equal((await hook(amy, "pre-tool", edit(amy, "文档/部署 说明.md"))).stdout, "");
+    assert.match(answer(await hook(bo, "pre-tool", edit(bo, "文档/部署 说明.md"))).systemMessage, /文档\/部署 说明\.md is being edited by amy@/u, branch);
+  }
+  // The same file changed by a script, with a name git would write as numbers.
+  mkdirSync(join(bo.dir, "文档"), { recursive: true });
+  writeFileSync(join(bo.dir, "文档", "部署 说明.md"), "x\n");
+  git(bo.dir, "add", "文档");
+  assert.deepEqual(gitStatusPaths(bo.dir).filter((p) => p.startsWith("文档")), ["文档/部署 说明.md"]);
+  assert.match(answer(await hook(bo, "stop", { session_id: "sessCHINESE", last_assistant_message: "ok" })).systemMessage, /文档\/部署 说明\.md \(amy@/u);
+  git(bo.dir, "mv", "README.md", "read me.md");
+  assert.ok(gitStatusPaths(bo.dir).includes("read me.md"));
+  assert.equal(gitStatusPaths(bo.dir).includes("README.md"), false);
+  for (const who of [amy, bo]) git(who.dir, "checkout", "-q", "-f", "main");
+  writeFileSync(join(bo.dir, "app.js"), "2\n");
+});
+
+test("a folder without git: join says there is no warning, and the note still names the files", async () => {
+  const home = join(work, "nogit");
+  const amy = { home, dir: join(home, "notes") };
+  mkdirSync(amy.dir, { recursive: true });
+  const joined = await joinIt(amy, "--key-file", keyFile(amy, amyKey));
+  assert.equal(joined.code, 0, joined.stderr);
+  assert.match(joined.stdout, /not in a git repository, so you are not warned when two people edit one file/u);
+  assert.doesNotMatch(joined.stdout, /a warning when two people edit one file\./u);
+  const mine = { session_id: "NOGIT1" };
+  await hook(amy, "post-tool", { ...edit(amy, "plan.md", mine), hook_event_name: "PostToolUse" });
+  await hook(amy, "stop", { ...mine, last_assistant_message: "Planned." });
+  const note = [...fake.spaces.get(DESIGN).files.keys()].find((p) => p.endsWith("-NOGIT1.md"));
+  assert.match(fake.read(DESIGN, note).text, /- plan\.md \(edited 1 time\)/u);
+});
+
+test("the command and the hooks run from a linked folder and from one with a space and Chinese in its name", async () => {
+  const amy = { home: join(work, "amy"), dir: join(work, "amy", "code", "web") };
+  const odd = join(work, "插件 folder");
+  mkdirSync(odd);
+  for (const part of ["bin", "hooks"]) cpSync(join(ROOT, part), join(odd, part), { recursive: true });
+  symlinkSync(ROOT, join(work, "linked"));
+  for (const root of [odd, join(work, "linked")]) {
+    assert.match((await runNode(amy, [join(root, "bin", "mirabase-team.mjs"), "status"])).stdout, /^checkout: /u, root);
+    assert.match((await runNode(amy, [join(root, "hooks", "mirabase.mjs"), "session-start", "--via", "settings"], { input: { session_id: "sessLINK", cwd: amy.dir } })).stdout, /Mirabase team: you are amy@/u, root);
+  }
+});
+
+test("on Windows, where files have no modes, the key file is still read", async () => {
+  const amy = { home: join(work, "amy"), dir: join(work, "amy", "code", "web") };
+  const loose = keyFile(amy, amyKey, { mode: 0o666, name: "windows.env" });
+  assert.match(keyFileProblem(loose), /mode is 666/u);
+  const real = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { ...real, value: "win32" });
+  try {
+    assert.equal(keyFileProblem(loose), undefined);
+  } finally {
+    Object.defineProperty(process, "platform", real);
+  }
 });
 
 test("Codex files are written when Codex is on the computer, unless refused", async () => {

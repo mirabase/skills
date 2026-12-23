@@ -120,6 +120,8 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
       return origEnd(...a);
     };
 
+    if (server.answerWith === 200) return send(res, 200, Buffer.from("<html>Sign in to this network</html>"), { "Content-Type": "text/html" });
+    if (server.answerWith) return fail(res, server.answerWith, "test", "answered by the test");
     const auth = /^Bearer (.+)$/u.exec(req.headers.authorization || "")?.[1];
     const key = auth && keys[auth];
     if (!key || key.revoked) return fail(res, 401, "unauthenticated", "missing or invalid API key");
@@ -297,6 +299,8 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
         const etag = `"${v.id}"`;
         const h = { ETag: etag };
         const view = q.get("view") || "raw";
+        // As the engine does: the memory file is written by the service and only has its raw view.
+        if (path.startsWith("/.mirabase/") && (view !== "raw" || q.has("max_chars"))) return fail(res, 422, "view_not_available", "this file only has view=raw", { field: "view" });
         if (view === "meta") return send(res, 200, entryJson(s, e), h);
         if (view === "text") {
           const text = v.bytes.toString("utf8");

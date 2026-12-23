@@ -32,9 +32,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 
-import {
-  addressProblem,
-} from "../hooks/mirabase.mjs";
+import { addressProblem, isMain } from "../hooks/mirabase.mjs";
 import {
   AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, hookShimFile,
   keyFileProblem, oneLine, personFile, principalsFile, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
@@ -391,8 +389,9 @@ const codexInstalled = () => existsSync(join(process.env.CODEX_HOME || join(home
 /** Connects this folder to one Space with a person's own key: checks first, then writes, then says who, where and what. */
 async function joinTeam(opts) {
   const start = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
-  const dir = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: start, encoding: "utf8" }).stdout?.trim() || start;
-  if (!existsSync(dir)) fail(`${dir} does not exist`);
+  if (!existsSync(start)) fail(`${start} does not exist`);
+  const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: start, encoding: "utf8" }).stdout?.trim();
+  const dir = resolve(top || start);
   if (dir === homedir()) fail("run this in a project folder, not in your home folder");
 
   const files = typeof opts["key-file"] === "string" ? [resolve(opts["key-file"])] : storedKeyFiles();
@@ -423,10 +422,11 @@ async function joinTeam(opts) {
   // Such a member cannot write the notes that others look at: they lie outside the folder.
   const folder = typeof space.write_root === "string" ? space.write_root : undefined;
   const readOnly = space.access_role === "viewer" || !(from.who.effective_capabilities ?? []).includes("knowledge:write");
-  say(`Joined: you are ${person} (${result.agent.instance}) in "${spaceName(space)}"${readers ? `, ${readers} member${readers === 1 ? "" : "s"}` : ""}. On in this folder: shared memory, what others change${readOnly ? "" : ", a warning when two people edit one file"}.`);
+  say(`Joined: you are ${person} (${result.agent.instance}) in "${spaceName(space)}"${readers ? `, ${readers} member${readers === 1 ? "" : "s"}` : ""}. On in this folder: shared memory, what others change${readOnly || !top ? "" : ", a warning when two people edit one file"}.`);
+  if (!top) say("This folder is not in a git repository, so you are not warned when two people edit one file here. Files in the Space itself are still protected.");
   if (readOnly) say("This key can only read: your notes and edits are not shared.");
   else if (folder !== undefined) say(`You write only in ${folder}. You are warned about other people's edits, but they are not told which files you edit, and no note is left when a session ends: tell them yourself.`);
-  else if (readers !== 1) say("Members can see your name here, the files you edit, and a note per session with your first request and last reply. MIRABASE_HANDOFF=off leaves the note out. Whole conversations are not shared.");
+  else if (readers !== 1) say("Members can see your name here, the files you edit, and, for a session that changed files, a note with your first request and last reply. MIRABASE_HANDOFF=off leaves the note out. Whole conversations are not shared.");
   say(`Start a new session here to use it.${codex ? " Codex: start it with `mirabase-team run -- codex`, and accept its hooks when it asks." : ""}`);
   if (unnamed) warn(`your name does not fit in letters and digits, so you are shown as ${person}. Run this again with --name <short name> to change it.`);
   if (Array.isArray(from.who.principal.roles) && from.who.principal.roles.includes("tenant_admin") && !Array.isArray(from.who.key?.allowed_space_ids)) warn("this key can do everything in the account. Ask for one limited to your Spaces.");
@@ -522,6 +522,7 @@ function run(opts) {
   if (command.length === 0) fail("usage: mirabase-team run [--dir <checkout>] -- <command…>");
   const value = checkoutKey(opts);
   const child = spawnSync(command[0], command.slice(1), { stdio: "inherit", env: { ...process.env, MIRABASE_API_KEY: value } });
+  if (child.error) fail(`could not start ${oneLine(command[0], 80)} (${child.error.code ?? child.error.name})`);
   process.exitCode = child.status ?? 1;
 }
 
@@ -613,6 +614,6 @@ export async function main(argv) {
   }
 }
 
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
+if (isMain(import.meta.url)) {
   await main(process.argv.slice(2));
 }

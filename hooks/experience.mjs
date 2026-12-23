@@ -60,12 +60,15 @@ const SECRET_RULES = [
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/gu, "[redacted-key]"],
   [/\bA[KS]IA[0-9A-Z]{16}\b/gu, "[redacted-key]"],
   [/\bAIza[0-9A-Za-z_-]{35}\b/gu, "[redacted-key]"],
-  [/\b(?:mb_live|mb_test|whsec|mbat)_[A-Za-z0-9_-]{12,}/gu, "[redacted-key]"],
+  [/\b(?:mb_live|mb_test|mb_manage|whsec|mbat)_[A-Za-z0-9_-]{12,}/gu, "[redacted-key]"],
   // `GITHUB_TOKEN=…`, `export DB_PASSWORD=…`, `--api-key …`: the value goes, the name stays. Upper-case names only:
   // prose such as "the password reset flow" is left alone.
   [/\b([A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?))=(?!\[redacted)("[^"]*"|'[^']*'|[^\s"';&|]+)/gu, "$1=[redacted]"],
   [/(--?(?:password|passwd|token|secret|api-?key|auth)(?:=|\s+))(?!\[redacted)[^\s"';&|]+/giu, "$1[redacted]"],
   [/\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)(["']?\s*[:=]\s*["']?)(?!\[redacted)[^\s"'&,;]{6,}/giu, "$1$2[redacted]"],
+  // `密码：…`, `口令是 …`, `password is …`. After a word instead of a colon the value must hold a digit, so prose is kept.
+  [/((?:密码|口令|密钥|令牌)["'”」]?\s{0,3}[:：=]\s{0,3}["'“「]?)(?!\[redacted)[!-~]{6,200}/gu, "$1[redacted]"],
+  [/((?:密码|口令|密钥|令牌|\bpassword|\bpasswd)\s{0,3}(?:是|为|改成|改为|is)\s{0,3}["'“「]?)(?!\[redacted)(?=[!-/:-~]{0,200}[0-9])[!-~]{6,200}/giu, "$1[redacted]"],
   // Credentials in a URL: `https://user:pass@host`. The scheme is bounded so a long run such as `a.a.a.…` (every dot a
   // place a scheme could start) is read once, not once per dot.
   [/(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/:@]+:[^\s/@]+@/giu, "$1[redacted]@"],
