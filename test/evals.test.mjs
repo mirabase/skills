@@ -14,7 +14,7 @@ import { loadSurface, startMockServer } from "../evals/lib/mock-server.mjs";
 import { buildRouter, evaluateTriggers, overlapReport, tokenize } from "../evals/lib/router.mjs";
 import { loadSkills } from "../evals/lib/skills.mjs";
 import { parseArgs, plan } from "../evals/live/run-live.mjs";
-import { scenarioFindings } from "../evals/run.mjs";
+import { everydayHits, scenarioFindings } from "../evals/run.mjs";
 
 const json = (name) => JSON.parse(readFileSync(new URL(`../evals/${name}`, import.meta.url), "utf8"));
 const skills = loadSkills();
@@ -39,6 +39,12 @@ test("the descriptions route the trigger set (lexical heuristic, offline)", () =
   assert.ok(result.top1 >= 0.93, `top-1 ${result.top1.toFixed(3)}; misses: ${misses}`);
   assert.ok(result.top2 >= 0.97, `top-2 ${result.top2.toFixed(3)}`);
   assert.ok(result.byLanguage.en >= 0.9 && result.byLanguage.zh >= 0.9, JSON.stringify(result.byLanguage));
+  // Everyday requests name no product; the word-overlap router finds few of them. The floor is what it finds today
+  // (0 of 34 before): session start carries the rule for the rest (hooks/spaces.mjs, everydayRule).
+  const day = everydayHits(router);
+  const found = ["read", "save", "edit"].reduce((n, group) => n + day[group].tuned[0] + day[group].held[0], 0);
+  assert.ok(found >= 6, JSON.stringify(day));
+  assert.ok(day.none.tuned[0] + day.none.held[0] >= 4, JSON.stringify(day));
   assert.ok(result.noneCorrect >= 0.66, `no-skill prompts ${result.noneCorrect.toFixed(3)}`);
 });
 

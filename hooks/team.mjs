@@ -1446,7 +1446,7 @@ export function identityLine(config, sid, g = gitInfo(config.team.root)) {
   const team = config.team;
   const role = team.person === undefined ? ` (role ${team.role})` : "";
   const handoff = team.handoffs ? ` The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.` : "";
-  const rule = team.person === undefined ? "" : " Read and write there unless the user names another Space.";
+  const rule = team.person === undefined ? "" : " Read and write there unless the user names another Space: pass its id as space_id to every mira.* tool.";
   return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}, session ${shortSession(sid)}, branch ${g.branch || "-"}.${rule}${handoff}`;
 }
 

@@ -1,0 +1,341 @@
+{
+  "about": "Things people say in an ordinary working day, without naming Mirabase. Scored apart from triggers.json, because the word-overlap router cannot tell many of them from any other question: a real agent also has the rules the plugin gives at session start. Half are held back: they were not used to choose words for the descriptions.",
+  "prompts": [
+    {
+      "id": "day-r01",
+      "lang": "en",
+      "group": "read",
+      "held_back": false,
+      "prompt": "When does version 2 launch?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r02",
+      "lang": "zh",
+      "group": "read",
+      "held_back": false,
+      "prompt": "2.0 哪天上线来着？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r03",
+      "lang": "en",
+      "group": "read",
+      "held_back": true,
+      "prompt": "Which database did we pick and why?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r04",
+      "lang": "zh",
+      "group": "read",
+      "held_back": true,
+      "prompt": "数据库最后定的哪个？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r05",
+      "lang": "en",
+      "group": "read",
+      "held_back": false,
+      "prompt": "What framework is the mobile app in?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r06",
+      "lang": "zh",
+      "group": "read",
+      "held_back": false,
+      "prompt": "账单页做到哪一步了？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r07",
+      "lang": "en",
+      "group": "read",
+      "held_back": true,
+      "prompt": "What day do our releases go out?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r08",
+      "lang": "zh",
+      "group": "read",
+      "held_back": true,
+      "prompt": "发布要几个人批准？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r09",
+      "lang": "en",
+      "group": "read",
+      "held_back": false,
+      "prompt": "How long is the login code valid?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r10",
+      "lang": "zh",
+      "group": "read",
+      "held_back": false,
+      "prompt": "上传文件最大多大？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r11",
+      "lang": "en",
+      "group": "read",
+      "held_back": true,
+      "prompt": "When does the Acme contract renew?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r12",
+      "lang": "zh",
+      "group": "read",
+      "held_back": true,
+      "prompt": "Acme 那边的联系人是谁？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r13",
+      "lang": "en",
+      "group": "read",
+      "held_back": false,
+      "prompt": "Who owns the Notion import this quarter?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r14",
+      "lang": "zh",
+      "group": "read",
+      "held_back": false,
+      "prompt": "新人报销超过多少要主管批？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r15",
+      "lang": "en",
+      "group": "read",
+      "held_back": true,
+      "prompt": "What page size limit does our API use?",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-r16",
+      "lang": "zh",
+      "group": "read",
+      "held_back": true,
+      "prompt": "免费版能建几个空间？",
+      "expect": "mirabase-recall"
+    },
+    {
+      "id": "day-d01",
+      "lang": "en",
+      "group": "save",
+      "held_back": false,
+      "prompt": "OK let's go with Redis for the queue, it's simpler to run.",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d02",
+      "lang": "zh",
+      "group": "save",
+      "held_back": false,
+      "prompt": "那就定了，发布改到周四下午五点。",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d03",
+      "lang": "en",
+      "group": "save",
+      "held_back": true,
+      "prompt": "We decided to drop IE support from March.",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d04",
+      "lang": "zh",
+      "group": "save",
+      "held_back": true,
+      "prompt": "以后错误信息都写中文和英文两份。",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d05",
+      "lang": "en",
+      "group": "save",
+      "held_back": false,
+      "prompt": "From now on, name branches feature/<ticket>.",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d06",
+      "lang": "zh",
+      "group": "save",
+      "held_back": false,
+      "prompt": "客户说预算上限是 20 万，按这个来。",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d07",
+      "lang": "en",
+      "group": "save",
+      "held_back": true,
+      "prompt": "Let's not use GraphQL. REST only.",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d08",
+      "lang": "zh",
+      "group": "save",
+      "held_back": true,
+      "prompt": "这个方案通过了，王负责，下周三前交。",
+      "expect": "mirabase-memories"
+    },
+    {
+      "id": "day-d09",
+      "lang": "en",
+      "group": "save",
+      "held_back": false,
+      "prompt": "I'm stopping here for today, the invoice list is half done.",
+      "expect": "mirabase-project-memory"
+    },
+    {
+      "id": "day-d10",
+      "lang": "zh",
+      "group": "save",
+      "held_back": false,
+      "prompt": "今天先到这，退款接口还没写测试。",
+      "expect": "mirabase-project-memory"
+    },
+    {
+      "id": "day-e01",
+      "lang": "en",
+      "group": "edit",
+      "held_back": false,
+      "prompt": "Update the release doc: releases now need three approvals.",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-e02",
+      "lang": "zh",
+      "group": "edit",
+      "held_back": false,
+      "prompt": "把 Q1 计划里的 Notion 导入改成赵负责。",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-e03",
+      "lang": "en",
+      "group": "edit",
+      "held_back": true,
+      "prompt": "Add a rate limit section to our API style page.",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-e04",
+      "lang": "zh",
+      "group": "edit",
+      "held_back": true,
+      "prompt": "新人入职文档里加一条：第一天领电脑。",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-e05",
+      "lang": "en",
+      "group": "edit",
+      "held_back": false,
+      "prompt": "Change the login code expiry to 15 minutes in the limits page.",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-e06",
+      "lang": "zh",
+      "group": "edit",
+      "held_back": false,
+      "prompt": "Acme 的联系人换成 Kim，改一下客户档案。",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-e07",
+      "lang": "en",
+      "group": "edit",
+      "held_back": true,
+      "prompt": "Rewrite the Q1 plan so billing comes last.",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-e08",
+      "lang": "zh",
+      "group": "edit",
+      "held_back": true,
+      "prompt": "把发布流程那篇整理成步骤列表。",
+      "expect": "mirabase-files"
+    },
+    {
+      "id": "day-n01",
+      "lang": "en",
+      "group": "none",
+      "held_back": false,
+      "prompt": "Write a function that reverses a linked list.",
+      "expect": null
+    },
+    {
+      "id": "day-n02",
+      "lang": "zh",
+      "group": "none",
+      "held_back": false,
+      "prompt": "把这句话翻译成英文：明天下雨。",
+      "expect": null
+    },
+    {
+      "id": "day-n03",
+      "lang": "en",
+      "group": "none",
+      "held_back": true,
+      "prompt": "What does git rebase --onto do?",
+      "expect": null
+    },
+    {
+      "id": "day-n04",
+      "lang": "zh",
+      "group": "none",
+      "held_back": true,
+      "prompt": "解释一下什么是闭包。",
+      "expect": null
+    },
+    {
+      "id": "day-n05",
+      "lang": "en",
+      "group": "none",
+      "held_back": false,
+      "prompt": "Fix the typo in README.md.",
+      "expect": null
+    },
+    {
+      "id": "day-n06",
+      "lang": "zh",
+      "group": "none",
+      "held_back": false,
+      "prompt": "这段正则为什么匹配不到换行？",
+      "expect": null
+    },
+    {
+      "id": "day-n07",
+      "lang": "en",
+      "group": "none",
+      "held_back": true,
+      "prompt": "Give me a regex for a UK postcode.",
+      "expect": null
+    },
+    {
+      "id": "day-n08",
+      "lang": "zh",
+      "group": "none",
+      "held_back": true,
+      "prompt": "17 乘以 23 等于多少？",
+      "expect": null
+    }
+  ]
+}

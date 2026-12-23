@@ -1,6 +1,6 @@
 ---
 name: mirabase
-description: Start here for Mirabase, the file space for agents. Decide whether something belongs in a file, a memory or the conversation record, store an email, transcript or web page, and pick the mirabase-* skill to load. Use at the start or end of a task, before context is compacted, or when unsure where to keep something, like “use Mirabase for this project”, “should this be a file or a memory?”, “keep what we need from this session”, 「这个该存成文件还是记忆」「这封邮件存到哪里」「任务结束了，把该留的存下来」. Not for a job another mirabase-* skill covers (setup, files, recover, branches, sync, recall, memories, access, team, project-memory, knowledge-base).
+description: Start here for Mirabase, the file space for agents. Decide whether something belongs in a file, a memory or the conversation record, store an email, transcript or web page, and pick the mirabase-* skill to load. Use at the start or end of a task, before context is compacted, or when unsure where to keep something, like “use Mirabase for this project”, “where should this go, a file or a memory?”, “keep what we need from this session”, 「这个该存成文件还是记忆」「这封邮件存到哪里」「任务结束了，把该留的存下来」. Not for a job another mirabase-* skill covers (setup, files, recover, branches, sync, recall, memories, access, team, project-memory, knowledge-base).
 ---
 
 # Mirabase: start here

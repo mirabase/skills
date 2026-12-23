@@ -66,6 +66,22 @@ export function scenarioFindings(scenarios, skills, catalog) {
   return findings;
 }
 
+/**
+ * Hits on the everyday requests (everyday.json), by kind and by half: `{ read: { tuned: [2, 8], held: [1, 8] }, … }`.
+ * Kept apart from the trigger accuracy: these do not name Mirabase, and a router that only compares words cannot tell
+ * most of them from any other question.
+ */
+export function everydayHits(router) {
+  const hits = {};
+  for (const item of JSON.parse(readFileSync(here("everyday.json"), "utf8")).prompts) {
+    const half = item.held_back ? "held" : "tuned";
+    hits[item.group] ??= { tuned: [0, 0], held: [0, 0] };
+    hits[item.group][half][1] += 1;
+    if (router.route(item.prompt) === item.expect) hits[item.group][half][0] += 1;
+  }
+  return hits;
+}
+
 export function report({ extraSkills, extraTriggers } = {}) {
   const skills = [...loadSkills(), ...(extraSkills ? loadSkills(extraSkills) : [])];
   const names = new Set();
@@ -83,6 +99,7 @@ export function report({ extraSkills, extraTriggers } = {}) {
   return {
     skills: skills.map((skill) => ({ name: skill.name, description_chars: skill.description.length })),
     triggers: evaluateTriggers(router, triggers),
+    everyday: everydayHits(router),
     overlap: overlapReport(router, skills),
     static: staticFindings(skills, catalog),
     scenarios: { count: scenarios.length, findings: scenarioFindings(scenarios, skills, catalog) },
@@ -117,6 +134,8 @@ function main() {
   }
   console.log("  narrowest correct margins:");
   for (const item of triggers.narrow) console.log(`    ${item.id} ${item.margin.toFixed(3)} ${item.prompt}`);
+  console.log("\nEveryday requests that do not name Mirabase (hits, tuned half + held-back half):");
+  for (const [group, { tuned, held }] of Object.entries(result.everyday)) console.log(`  ${group}: ${tuned.join("/")} + ${held.join("/")}`);
   console.log("\nDescription overlap (cosine, highest first):");
   for (const pair of overlap.pairs.slice(0, 5)) console.log(`  ${pair.pair.join(" ~ ")}: ${pair.similarity.toFixed(3)}`);
   console.log(`  example phrases shared by two skills: ${overlap.sharedPhrases.length}`);

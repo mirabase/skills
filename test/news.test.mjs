@@ -236,6 +236,7 @@ const saved = (words) => fake.ingested.filter((i) => i.text.includes(words)).map
 test("a conversation is not saved where others can read it", async () => {
   const shared = await start();
   assert.match(shared.stdout, /this conversation is not saved: "Product" is shared by 2 members\./u);
+  assert.match(shared.stdout, /with scope "project", so the other members get it/u);
   for (const event of ["pre-compact", "session-end"]) await hook(event, { transcript_path: transcript("my salary is a secret-one") });
   assert.deepEqual(saved("secret-one"), []);
   // Nothing kept a session-start answer either.
@@ -256,7 +257,7 @@ test("with a Space of one's own it goes there; when the members cannot be counte
   fake.describe(OWN, { name: "Amy", default_of: "prn_amy", members: { prn_amy: { role: "owner" } } });
   const own = await hook("session-start", { session_id: "own" });
   assert.match(own.stdout, /this conversation is saved to "Amy" \(only you can read it\)/u);
-  assert.match(own.stdout, /read and write in "Product" unless the user names another Space/u);
+  assert.match(own.stdout, /read and write in "Product" unless the user names another Space: pass space_id col_team to every/u);
   await hook("session-end", { session_id: "own", transcript_path: transcript("secret-four") });
   assert.deepEqual(saved("secret-four"), [OWN]);
 

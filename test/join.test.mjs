@@ -131,7 +131,7 @@ test("one command turns an empty home into a connected checkout", async () => {
 
   const start = await hook(amy, "session-start", { source: "startup" });
   assert.match(start.stdout, /you are amy@[0-9a-f]{4}\.web in Space "Design" \(col_design\)/u);
-  assert.match(start.stdout, /Read and write there unless the user names another Space\./u);
+  assert.match(start.stdout, /Read and write there unless the user names another Space: pass its id as space_id/u);
   assert.match(start.stdout, /this conversation is not saved: "Design" is shared by 6 members\./u);
 
   // The key file may go afterwards: the next folder uses the stored one, and the same name.

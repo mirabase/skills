@@ -1,6 +1,6 @@
 ---
 name: mirabase-files
-description: Work with files at paths in a Mirabase Space. List, read, write, edit, move, rename, copy, make folders, upload a PDF or image, download the original, read a CSV as a table, and use etags so agents do not overwrite each other. Use when the user says “save this report to /reports/q3.md”, “read /notes/plan.md”, “move the drafts folder”, “upload this PDF”, 「把方案写到 /docs/plan.md」「读一下这个文件」「把文件夹改个名」「上传这份 PDF」. Not for old versions or deleted files (mirabase-recover), branches (mirabase-branches), or finding files by meaning (mirabase-recall).
+description: Work with files at paths in a Mirabase Space. List, read, write, edit, move, rename, copy, make folders, upload a PDF or image, download the original, read a CSV as a table, and use etags so agents do not overwrite each other. Use when the user says “update the onboarding doc”, “add a section to our style page”, “save this report to /reports/q3.md”, “read /notes/plan.md”, “move the drafts folder”, “upload this PDF”, 「改一下那份文档」「给那篇加一条」「把方案写到 /docs/plan.md」「读一下这个文件」「把文件夹改个名」「上传这份 PDF」. Not for source code, old versions or deleted files (mirabase-recover), branches (mirabase-branches), or finding files by meaning (mirabase-recall).
 ---
 
 # Files at paths

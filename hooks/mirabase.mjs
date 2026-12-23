@@ -36,7 +36,7 @@ import { fileURLToPath } from "node:url";
 
 import { captureAllowed, consentCommand, pendingTask, redactSecrets, sendTask } from "./experience.mjs";
 import { checkNews, EDIT_EVERY_MS, forgetNews, startNews } from "./news.mjs";
-import { captureLine, placeOf, spaceLine } from "./spaces.mjs";
+import { captureLine, everydayRule, placeOf, spaceLine } from "./spaces.mjs";
 import * as team from "./team.mjs";
 
 export const VERSION = "0.11.8";
@@ -475,7 +475,7 @@ export async function sessionStartText(config, cwd = "", sessionId = "") {
   const changes = activity.ok ? activityLines(activity.value, state.who?.principal?.id) : [];
   if (state.state !== "connected") return connectionNote(config, state);
   rememberPlace(config, sessionId, place);
-  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), spaceLine(place)].filter(Boolean).join("\n");
+  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), spaceLine(place), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   if (remembered === "" && changes.length === 0) return notice;
   return [
     notice,
@@ -761,7 +761,7 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   const alone = config.team.person !== undefined && place.readers === 1;
   if (team.loadState(config, sid).alone !== alone) team.saveState(config, sid, { ...team.loadState(config, sid), alone });
   const identity = start?.identity ?? team.identityLine(config, sessionId);
-  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), identity].join("\n");
+  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), identity, everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   if (start !== undefined) {
     team.metric(config, { event: "session-start", host: config.team.host, session: team.shortSession(sessionId), instance: config.team.instance, ms: start.ms, handoffs: start.handoffs, lease_warnings: start.leaseWarnings, g1: start.features.g1, g2: start.features.g2 });
   }
