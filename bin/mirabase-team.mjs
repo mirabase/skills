@@ -5,6 +5,8 @@
 //
 //   mirabase-team join   --key-file <file with mode 600> [--space <Space>] [--name <short name>] [--dir <folder>]
 //                        [--api-url <address>] [--hooks settings|plugin] [--no-codex]
+//   mirabase-team join   --no [--dir <folder>]     not the Space this repository suggests; not asked again here
+//   mirabase-team status [--dir <folder>]          where this folder looks first, where it saves, who can read that
 //
 // Several agents in roles, set up by an administrator:
 //
@@ -18,7 +20,6 @@
 //   mirabase-team run    [--dir <checkout>] -- <command…>           starts a command with MIRABASE_API_KEY set
 //   mirabase-team rotate --role <role> --admin-key-file <file> [--space <Space>]
 //   mirabase-team revoke --role <role> --admin-key-file <file> [--space <Space>]
-//   mirabase-team status [--dir <checkout>]
 //
 // `join` checks the key, the Space and one read before it writes anything, and puts everything back when a write fails.
 //
@@ -32,13 +33,14 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 
-import { addressProblem, isMain } from "../hooks/mirabase.mjs";
+import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
   AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, hookShimFile,
   keyFileProblem, oneLine, personFile, principalsFile, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
   spaceFolder, suggestedSpace, teamHome, teamRecordFile, trustedAgent,
 } from "../hooks/team.mjs";
-import { findSpace } from "../hooks/spaces.mjs";
+import { declineSuggestion, findSpacesTyped, readersOf } from "../hooks/routing.mjs";
+import { captureLine, findSpace, nameOf, placeOf } from "../hooks/spaces.mjs";
 
 /**
  * The roles and what each gets. `worker` writes in proposal mode: files it creates it changes directly,
@@ -332,9 +334,14 @@ async function chooseSpace(found, opts, dir) {
   if (all.length === 0) fail("this key reaches no Space yet. Ask the person who gave it to you to add you to one");
   const spaces = all.map((c) => c.space);
   const pick = (ref) => all.find((c) => c.space === findSpace(spaces, ref));
+  const typed = (ref) => {
+    const meant = findSpacesTyped(spaces, ref);
+    if (meant.length > 1) fail(`${oneLine(ref, 80)} can mean ${meant.length} Spaces. Choose one:\n${spaceList(meant)}`);
+    return all.find((c) => c.space === meant[0]);
+  };
   const fromFile = found.length === 1 ? found[0].space : undefined;
   const suggested = suggestedSpace(dir);
-  if (typeof opts.space === "string") return pick(opts.space) ?? fail(`this key does not reach a Space called ${oneLine(opts.space, 80)}. It reaches:\n${spaceList(spaces)}`);
+  if (typeof opts.space === "string") return typed(opts.space) ?? fail(`this key does not reach a Space called ${oneLine(opts.space, 80)}. It reaches:\n${spaceList(spaces)}`);
   const named = fromFile === undefined ? undefined : pick(fromFile) ?? fail(`the key file names the Space ${oneLine(fromFile, 80)}, which this key does not reach. It reaches:\n${spaceList(spaces)}`);
   const proposed = suggested === undefined ? undefined : pick(suggested);
   if (named !== undefined && proposed !== undefined && named !== proposed) {
@@ -345,7 +352,7 @@ async function chooseSpace(found, opts, dir) {
   if (!canAsk()) fail(`this key reaches ${all.length} Spaces. Choose the one for this folder with --space:\n${spaceList(spaces)}${proposed ? `\nThis repository suggests "${spaceName(proposed.space)}".` : ""}`);
   say(`Which Space should this folder use?\n${spaceList(spaces)}`);
   const answer = await ask(proposed ? `Space [${spaceName(proposed.space)}]: ` : "Space: ");
-  return (answer === "" ? proposed : pick(answer)) ?? fail("no such Space; nothing was changed");
+  return (answer === "" ? proposed : typed(answer)) ?? fail("no such Space; nothing was changed");
 }
 
 /** The person's short name: given, kept from before, their own when it fits, or asked for once. */
@@ -393,6 +400,11 @@ async function joinTeam(opts) {
   const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: start, encoding: "utf8" }).stdout?.trim();
   const dir = resolve(top || start);
   if (dir === homedir()) fail("run this in a project folder, not in your home folder");
+  if (opts.no === true) {
+    const declined = declineSuggestion(start);
+    say(declined === undefined ? "This folder suggests no Space. Nothing was changed." : `Noted: this folder does not use "${declined}". You are not asked again on this computer, unless the repository suggests another one.`);
+    return;
+  }
 
   const files = typeof opts["key-file"] === "string" ? [resolve(opts["key-file"])] : storedKeyFiles();
   if (files.length === 0) fail("--key-file <your key file> is needed: the file with MIRABASE_API_KEY=… that you were given (chmod 600)");
@@ -564,11 +576,29 @@ async function revoke(opts) {
 
 // ---------- status ----------
 
+/** Where a session here looks first, where it saves, and who can read that. The same facts as session start uses. */
+async function sayPlace(config, joined) {
+  const place = await placeOf(config);
+  if (place.spaces === undefined) {
+    say("spaces: the list could not be read just now");
+    return;
+  }
+  const shown = (space, readers) => `${nameOf(space)} (${readersOf(readers)})`;
+  say(`reads: ${place.spaces.length === 1 ? "the one Space this key reaches" : `all ${place.spaces.length} Spaces this key reaches`}${place.current === undefined ? "" : `, ${shown(place.current, place.readers)} first`}`);
+  const own = place.own === undefined ? "asks you where, because this key has no Space of your own" : shown(place.own, place.ownReaders);
+  if (joined && place.current !== undefined) say(`saves: what is for the team to ${shown(place.current, place.readers)}; what is private or unclear: ${own}`);
+  else if (place.spaces.length === 1 && place.current !== undefined) say(`saves: ${shown(place.current, place.readers)}`);
+  else say(`saves: where you say, or where it clearly belongs; otherwise: ${own}`);
+  say(captureLine(config, place).replace(/^Mirabase plugin: /u, "").replace(/ Do not send [^.]*\.conversation\.ingest\./u, ""));
+}
+
 async function status(opts) {
   const dir = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
   const found = trustedAgent(dir);
   if (found === undefined) {
     say(`${dir}: not part of a team (no ${AGENT_FILE}).`);
+    const config = settings();
+    if (config.apiKey !== "" && config.apiProblem === undefined) await sayPlace(config, false);
     return;
   }
   if (found.untrusted) {
@@ -593,6 +623,7 @@ async function status(opts) {
   const principal = who.json?.principal ?? {};
   const name = principal.display_name ?? who.json?.display_name;
   say(`whoami: principal ${principal.id}${name ? ` ("${name}")` : ""}, capabilities ${(who.json?.effective_capabilities ?? []).join(" ")}${who.json?.key?.expires_at ? `, key expires ${who.json.key.expires_at}` : ""}`);
+  await sayPlace({ ...settings(), apiUrl: apiUrlOf(opts, a.api_url), apiKey: readKeyFile(file), space: a.space, apiProblem: undefined }, true);
 }
 
 const COMMANDS = { join: joinTeam, init, assign, key, run, rotate, revoke, status, whoami: status };

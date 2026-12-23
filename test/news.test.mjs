@@ -299,7 +299,7 @@ test("with a Space of one's own it goes there; when the members cannot be counte
   fake.describe(OWN, { name: "Amy", default_of: "prn_amy", members: { prn_amy: { role: "owner" } } });
   const own = await hook("session-start", { session_id: "own" });
   assert.match(own.stdout, /this conversation is saved to "Amy" \(only you can read it\)/u);
-  assert.match(own.stdout, /read and write in "Product" unless the user names another Space: pass space_id col_team to every/u);
+  assert.match(own.stdout, /"Product" \(space_id col_team, 2 members\) is read first here\. MIRABASE_SPACE says so for the whole computer; this folder joined no Space, so \(3\) below does not apply\./u);
   await hook("session-end", { session_id: "own", transcript_path: transcript("secret-four") });
   assert.deepEqual(saved("secret-four"), [OWN]);
 

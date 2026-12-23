@@ -181,9 +181,7 @@ export function findAgent(dir) {
 
 /** The record of assigned checkouts. A file another user could write is not read. */
 export function readCheckouts(env = process.env) {
-  const file = checkoutsFile(env);
-  if (keyFileProblem(file) !== undefined) return {};
-  return readJsonFile(file) ?? {};
+  return readPrivateJson(checkoutsFile(env));
 }
 
 /** Records a checkout as assigned on this machine (by `mirabase-team assign` and the worktree hooks). */
@@ -321,13 +319,16 @@ export function oneLine(text, max = 200) {
  * The Space a repository suggests in `.mirabase/project.json` (`{"space": "<name>"}`), or undefined. Only shown: which
  * Space a checkout uses is decided on this machine by `mirabase-team join`, never by a file that came with a clone.
  */
-export function suggestedSpace(dir) {
+export const suggestedSpace = (dir) => suggestion(dir)?.space;
+
+/** The same with the folder that holds the file: `{ root, space }`. */
+export function suggestion(dir) {
   if (typeof dir !== "string" || dir === "") return undefined;
   let at = resolve(dir);
   for (;;) {
     if (at !== homedir()) {
       const value = readJsonFile(join(at, ".mirabase", "project.json"));
-      if (value !== undefined) return typeof value.space === "string" && oneLine(value.space, 80) !== "" ? oneLine(value.space, 80) : undefined;
+      if (value !== undefined) return typeof value.space === "string" && oneLine(value.space, 80) !== "" ? { root: realOf(at), space: oneLine(value.space, 80) } : undefined;
     }
     const up = dirname(at);
     if (existsSync(join(at, ".git")) || up === at) return undefined;
@@ -778,7 +779,10 @@ function writeAtomic(file, value) {
   renameSync(tmp, file);
 }
 
-function writePrivateJson(file, value) {
+/** A private file of the team folder as an object; `{}` when it is missing, broken or another user could write it. */
+export const readPrivateJson = (file) => (keyFileProblem(file) === undefined ? readJsonFile(file) ?? {} : {});
+
+export function writePrivateJson(file, value) {
   privateDir(dirname(file));
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
@@ -1564,8 +1568,7 @@ export function identityLine(config, sid, g = gitInfo(config.team.root)) {
   const handoff = !team.handoffs ? "" : team.person === undefined
     ? ` The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.`
     : ` The plugin notes the files you edited in /handoffs/${team.instance}/ when you stop.`;
-  const rule = team.person === undefined ? "" : " Read and write there unless the user names another Space: pass its id as space_id to every mira.* tool.";
-  return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}, session ${shortSession(sid)}, branch ${g.branch || "-"}.${rule}${handoff}`;
+  return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}, session ${shortSession(sid)}, branch ${g.branch || "-"}.${handoff}`;
 }
 
 /**

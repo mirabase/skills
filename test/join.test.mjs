@@ -131,7 +131,7 @@ test("one command turns an empty home into a connected checkout", async () => {
 
   const start = await hook(amy, "session-start", { source: "startup" });
   assert.match(start.stdout, /you are amy@[0-9a-f]{4}\.web in Space "Design" \(col_design\)/u);
-  assert.match(start.stdout, /Read and write there unless the user names another Space: pass its id as space_id/u);
+  assert.match(start.stdout, /this key reaches one Space, "Design" \(space_id col_design, 6 members\)\. Save there only what is for the team\./u);
   assert.match(start.stdout, /this conversation is not saved: "Design" is shared by 6 members\./u);
 
   // The key file may go afterwards: the next folder uses the stored one, and the same name.
@@ -190,7 +190,9 @@ test("several Spaces and no choice: it asks, and a repository only suggests", as
   const before_ = files(tom.dir);
   const start = await runNode(tom, [HOOK, "session-start"], { input: { session_id: "t1", cwd: tom.dir }, env: { MIRABASE_API_KEY: twoKey, MIRABASE_API_URL: API } });
   assert.match(start.stdout, /this repository suggests the Space "Writing"/u);
-  assert.match(start.stdout, /this key reaches 2 Spaces \("Design", "Writing"\) and none is chosen for this folder, so nothing was read/u);
+  assert.match(start.stdout, /this key reaches 2 Spaces \("Design", "Writing"\) and none is chosen for this folder, so nothing was read at session start/u);
+  assert.match(start.stdout, /ask once where it goes; if nobody can answer, do not save it and say so/u);
+  assert.doesNotMatch(start.stdout, /to every mira\.\* tool/u, "searching works without choosing");
   assert.match(start.stdout, /this conversation is not saved, because no Space is chosen/u);
   assert.deepEqual(files(tom.dir), before_);
   assert.match((await joinIt(tom, "--key-file", file)).stderr, /This repository suggests "Writing"/u);
