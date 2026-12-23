@@ -51,6 +51,8 @@ const OVERLAP_EVERY_MS = 60_000;
 const OVERLAP_FILES = 10;
 /** After a request found the engine unreachable, edits skip the lease check for this long. */
 const UNREACHABLE_BACKOFF_MS = 60_000;
+/** The same after an answer that came too late: a busy engine is back sooner than one that is gone. */
+export const SLOW_BACKOFF_MS = 10_000;
 const LIST_PAGES = 10;
 const OWN_NOTE_CHARS = 1_500;
 const OTHER_NOTE_CHARS = 600;
@@ -352,18 +354,29 @@ export async function request(config, method, path, { body, raw, headers = {}, t
     payload = JSON.stringify(body);
     sent["Content-Type"] = "application/json";
   }
+  const until = Date.now() + timeout;
   try {
-    const response = await fetch(`${config.apiUrl}${path}`, { method, headers: sent, body: payload, signal: AbortSignal.timeout(timeout) });
-    const text = await response.text();
-    let json;
-    try {
-      json = text ? JSON.parse(text) : null;
-    } catch {
-      json = undefined;
+    const send = async () => {
+      const response = await fetch(`${config.apiUrl}${path}`, { method, headers: sent, body: payload, signal: AbortSignal.timeout(Math.max(1, until - Date.now())) });
+      const text = await response.text();
+      let json;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = undefined;
+      }
+      return { response, text, json };
+    };
+    let { response, text, json } = await send();
+    // Somebody else is writing to the Space at this moment. Giving up here would leave out the note that others look at.
+    for (let again = 0; again < 3 && response.status === 409 && json?.error?.code === "space_busy" && until - Date.now() > 600; again += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 150 + Math.random() * 250));
+      ({ response, text, json } = await send());
     }
     return { ok: response.ok, status: response.status, etag: response.headers.get("etag") ?? undefined, text, json };
   } catch (error) {
     config.down = true;
+    config.slow = error?.name === "TimeoutError";
     return { ok: false, status: 0, error: error instanceof Error ? error.name : "error" };
   }
 }
@@ -771,6 +784,8 @@ export function loadState(config, sid) {
   return {
     leases: state.leases ?? {}, touched: state.touched ?? {}, prompted: Boolean(state.prompted), packIds: state.packIds ?? [],
     warned: state.warned ?? {}, unreachableUntil: typeof state.unreachableUntil === "number" ? state.unreachableUntil : 0,
+    // `missedTold`: the user was told that edits are not being compared; cleared when a check gets an answer again.
+    missedTold: Boolean(state.missedTold),
     // `refused`: lease files the Space did not let this session write; `refusedTold`: the user was told once.
     refused: state.refused ?? {}, refusedTold: Boolean(state.refusedTold),
     // `alone`: nobody else is in this Space, so there is nobody to warn.
@@ -1125,8 +1140,11 @@ const leaseEnd = (config) => new Date(Date.now() + config.team.leaseMinutes * 60
 const leaseLeft = (expires) => (isTime(expires) ? Date.parse(expires) - Date.now() : 0);
 const leaseActive = (l) => !l.released && Date.parse(l.expires) > Date.now();
 const recentlyEdited = (config, l) => Boolean(l.last_edit_at) && minutesAgo(l.last_edit_at) <= config.team.recentMinutes;
-/** The lease of an earlier session of this same instance in this same checkout that ended: a predecessor, not a rival. */
-const predecessor = (config, g, l) => l.released && l.instance === config.team.instance && l.checkout === g.checkout;
+/**
+ * The lease of an earlier session of this same instance in this same checkout that ended: a predecessor, not a rival.
+ * One that ran out counts too: a session that was killed, or ended on a slow connection, never marked it released.
+ */
+const predecessor = (config, g, l) => !leaseActive(l) && l.instance === config.team.instance && l.checkout === g.checkout;
 /**
  * Another session's lease that should stop an edit: active, or edited lately and not merged yet. A predecessor's lease
  * stops only a command that would discard its uncommitted change (`withPredecessor`): continuing its work is expected,
@@ -1249,6 +1267,9 @@ function leaseText(conflicts, mode, host) {
   return `${facts} The change was stopped before anything was written. Tell the user which file and which session, and ask whether to go on. Only if the user agrees, run the same ${host === "codex" ? "change" : "tool call"} again, unchanged: only that is let through, and any other change to this file is stopped again. Do not work around this with another tool.`;
 }
 
+/** Said once per outage: without it a user believes a colleague's edit would still be noticed. */
+const missedCheck = (rel) => `Mirabase did not answer in time, so ${oneLine(rel, 120)} was not compared with what others are editing. The edit was not stopped. The next edits are checked again as soon as it answers.`;
+const backoff = (config) => (config.slow ? SLOW_BACKOFF_MS : UNREACHABLE_BACKOFF_MS);
 /** Said once a session when the Space refuses this session's lease (HTTP 403). */
 export const REFUSED_CLAIM = "Mirabase: others will not see that you are editing this file, because the Space refused the note about it (HTTP 403). The edit itself is not affected.";
 
@@ -1302,7 +1323,11 @@ export async function beforeEdit(config, input) {
     if (found?.rival) conflicts.push({ rel: check.rel, rival: found.rival, discard: check.discard });
     if (config.down) break;
   }
-  if (config.down) state.unreachableUntil = Date.now() + UNREACHABLE_BACKOFF_MS;
+  const missed = config.down && !state.missedTold ? missedCheck(checks[0].rel) : "";
+  if (config.down) {
+    state.unreachableUntil = Date.now() + backoff(config);
+    state.missedTold = true;
+  } else if (counters.requests > 0) state.missedTold = false;
   if (mode === "once" || mode === "warn") {
     for (const c of conflicts) {
       const key = leaseDir(leaseScope(g.branch, g.checkout), c.rel);
@@ -1310,8 +1335,9 @@ export async function beforeEdit(config, input) {
       state.warned[key] = { session: c.rival.session, at: Date.now(), calls: [...earlier, call].slice(-8) };
     }
   }
-  const unseen = counters.blocked && !state.refusedTold ? REFUSED_CLAIM : "";
-  if (unseen !== "") state.refusedTold = true;
+  const refused = counters.blocked && !state.refusedTold ? REFUSED_CLAIM : "";
+  if (refused !== "") state.refusedTold = true;
+  const unseen = [refused, missed].filter(Boolean).join(" ");
   saveState(config, sid, state);
   const me = shortSession(sid);
   metric(config, { event: "pre-tool", host: config.team.host, session: me, instance: config.team.instance, tool: targets.shell ? "shell" : "edit", paths: checks.length, ms: Date.now() - t0, requests: counters.requests, warned: conflicts.length > 0, conflicts412: counters.conflicts, lease_blocked_403: counters.blocked, unreachable: Boolean(config.down), mode });
@@ -1352,7 +1378,7 @@ export async function afterEdit(config, input) {
       delete state.leases[own];
     }
   }
-  if (config.down) state.unreachableUntil = Date.now() + UNREACHABLE_BACKOFF_MS;
+  if (config.down) state.unreachableUntil = Date.now() + backoff(config);
   saveState(config, sid, state);
 }
 
@@ -1385,12 +1411,10 @@ export async function overlapReport(config, sid) {
 export async function releaseLeases(config, sid) {
   const g = gitInfo(config.team.root);
   const state = loadState(config, sid);
-  for (const [path, held] of Object.entries(state.leases)) {
-    if (config.down) break;
-    const current = await readLease(config, path);
-    if (!current.lease || current.lease.session !== shortSession(sid) || !current.etag) continue;
-    await putLease(config, path, leaseBody(config, sid, g, held.rel, { since: current.lease.since, last_edit_at: state.touched[held.rel]?.at ?? current.lease.last_edit_at ?? nowIso(), released: true, expires: nowIso() }), { "If-Match": current.etag });
-  }
+  // Together, and without reading first: SessionEnd has 2.5 seconds, and one after the other a session with a dozen
+  // files left the last ones "being edited". `If-Match` leaves a lease alone that is no longer this session's.
+  await Promise.all(Object.entries(state.leases).filter(([, held]) => held.etag).map(([path, held]) =>
+    putLease(config, path, leaseBody(config, sid, g, held.rel, { since: held.since ?? nowIso(), last_edit_at: state.touched[held.rel]?.at ?? nowIso(), released: true, expires: nowIso() }), { "If-Match": held.etag })));
   state.leases = {};
   saveState(config, sid, state);
 }
@@ -1420,9 +1444,13 @@ export async function contextPack(config, task, budget, { skip = [] } = {}) {
   const items = Array.isArray(result.json.items) ? result.json.items : [];
   const dropped = (i) => typeof i?.path === "string" && (TEAM_PATHS.some((p) => i.path.startsWith(p)) || skip.includes(i.path));
   const kept = items.filter((i) => !dropped(i));
-  const text = kept.length === items.length && typeof result.json.rendered?.text === "string"
-    ? result.json.rendered.text
-    : kept.map((i) => `[${i.citation_id}] ${i.path ?? i.title ?? ""}\n${i.text ?? ""}`).join("\n\n");
+  const rendered = typeof result.json.rendered?.text === "string" ? result.json.rendered.text : "";
+  // The team's memories stand in the rendered text before the first item, and nowhere in `items`: without this they
+  // were lost as soon as a handoff was among the hits, which in a working team is nearly always.
+  const start = items.length === 0 ? -1 : rendered.indexOf(`\n[${items[0].citation_id}]`);
+  const text = kept.length === items.length && rendered !== ""
+    ? rendered
+    : [start > 0 ? rendered.slice(0, start).trim() : "", ...kept.map((i) => `[${i.citation_id}] ${i.path ?? i.title ?? ""}\n${i.text ?? ""}`)].filter(Boolean).join("\n\n");
   return { text: spaceText(text).trim(), packId: result.json.pack_id, tokens: kept.length === items.length ? result.json.tokens_used : Math.ceil(text.length / 4), status: result.status, dropped: items.length - kept.length };
 }
 

@@ -139,7 +139,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
     const reaches = (s) => !key.allowed_space_ids || key.allowed_space_ids.includes(s);
     if (req.method === "GET" && url.pathname === "/v2/spaces") {
       const data = [...new Set([...(key.allowed_space_ids ?? []), ...spaces.keys()])].filter(reaches).map(space)
-        .map((s) => ({ id: s.id, name: s.name, ...(s.external_id ? { external_id: s.external_id } : {}), is_default: s.default_of === key.principal_id, access_role: s.default_of === key.principal_id ? "owner" : s.members.get(key.principal_id)?.role ?? "editor" }));
+        .map((s) => ({ id: s.id, name: s.name, ...(s.external_id ? { external_id: s.external_id } : {}), is_default: s.default_of === key.principal_id, ...(key.write_root ? { write_root: key.write_root } : {}), access_role: s.default_of === key.principal_id ? "owner" : s.members.get(key.principal_id)?.role ?? "editor" }));
       return send(res, 200, { data });
     }
     const membersRoute = /^\/v2\/spaces\/([^/]+)\/members$/u.exec(url.pathname);
@@ -271,7 +271,9 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
         used += t;
         items.push({ entry_id: x.e.id, version_id: x.e.versions.at(-1).id, space_id: x.s, title: x.e.path.split("/").pop(), text: x.text, citation_id: `c${i + 1}`, path: x.e.path });
       }
-      const rendered = items.map((it) => `[${it.citation_id}] ${it.path}\n${it.text}`).join("\n\n");
+      // As the engine renders it: the team's memories before the first item, and not in `items`.
+      const team = [...memories.values()].filter((m) => ids.includes(m.space_id) && m.scope === "project").map((m) => `- [m1] ${m.text}`);
+      const rendered = [team.length > 0 ? `Memory:\n${team.join("\n")}` : "", ...items.map((it) => `[${it.citation_id}] ${it.path}\n${it.text}`)].filter(Boolean).join("\n\n");
       return send(res, 200, {
         pack_id: id("pack"), items, tokens_used: used, budget_tokens: budget,
         ...(b.render === "compact" ? { rendered: { text: rendered, tokens: Math.ceil(rendered.length / 4) } } : {}),

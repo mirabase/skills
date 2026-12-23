@@ -250,7 +250,9 @@ test("a name that does not fit is asked for once", async () => {
 
 test("a refused lease is said once, and does not stop the edit; a read-only key says what it cannot do", async () => {
   const ned = computer("ned");
-  await joinIt(ned, "--key-file", keyFile(ned, narrowKey));
+  const limited = await joinIt(ned, "--key-file", keyFile(ned, narrowKey));
+  assert.match(limited.stdout, /You write only in \/docs\/\. You are warned about other people's edits, but they are not told which files you edit/u);
+  assert.doesNotMatch(limited.stdout, /Members can see your name here, the files you edit/u);
   const first = answer(await hook(ned, "pre-tool", edit(ned, "new.js")));
   assert.match(first.systemMessage, /others will not see that you are editing this file/u);
   assert.equal(first.hookSpecificOutput, undefined);

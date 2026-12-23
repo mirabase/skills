@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 
 import { editedPaths, gitInfo, instanceName, leaseDir, leaseFile, leaseScope, mergeCodexToml, mergeHooks, shellTargets, shortSession, validLease } from "../hooks/team.mjs";
@@ -396,7 +397,11 @@ test("S8 failures do not interrupt the session", async (t) => {
   const r = await hook("session-start", { ...J, hook_event_name: "SessionStart" }, down);
   await t.test("server unreachable: exit 0, the session is told nothing was read", () => assert.ok(r.code === 0 && /not connected/u.test(ctx(r)), ctx(r)));
   const e = await hook("pre-tool", edit(J, "README.md"), down);
-  await t.test("server unreachable: the edit check lets the edit through silently", () => assert.ok(e.code === 0 && e.stdout.trim() === ""));
+  await t.test("server unreachable: the edit check lets the edit through and tells the user it was not compared", () => {
+    const out = JSON.parse(e.stdout);
+    assert.ok(e.code === 0 && out.hookSpecificOutput === undefined);
+    assert.match(out.systemMessage, /README\.md was not compared with what others are editing/u);
+  });
   const s = await hook("stop", { ...J, hook_event_name: "Stop", last_assistant_message: "x" }, down);
   await t.test("server unreachable: Stop exits 0", () => assert.equal(s.code, 0));
   const bad = join(work, "bad-wt");
@@ -902,6 +907,81 @@ test("S21 an unreachable engine is given up on for a while", async (t) => {
     assert.equal(second.stdout.trim(), "");
     assert.equal(seen.length, 1);
     assert.equal(seen[0].unreachable, true);
+  });
+});
+
+test("S21 an engine that is slow or busy: the check comes back soon, and the user knows when it was missing", async (t) => {
+  let mode = "slow";
+  let busy = 0;
+  // In front of the test's engine: it leaves requests unanswered, or refuses the first two writes as busy.
+  const front = createServer(async (req, res) => {
+    if (mode === "slow") return;
+    if (mode === "busy" && req.method === "PUT" && busy < 2) {
+      busy += 1;
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "space_busy", status: 409, message: "another write holds this Space", retryable: true } }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const headers = { ...req.headers };
+    for (const h of ["host", "connection", "content-length", "transfer-encoding"]) delete headers[h];
+    const answer = await fetch(`${API}${req.url}`, { method: req.method, headers, ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}) });
+    res.writeHead(answer.status, { "Content-Type": answer.headers.get("content-type") ?? "text/plain", ...(answer.headers.get("etag") ? { ETag: answer.headers.get("etag") } : {}) });
+    res.end(Buffer.from(await answer.arrayBuffer()));
+  });
+  await new Promise((r) => front.listen(0, "127.0.0.1", r));
+  t.after(() => { front.closeAllConnections(); front.close(); });
+  const via = { MIRABASE_API_URL: `http://127.0.0.1:${front.address().port}` };
+  const S = session(repo, "sessSLOW-2323");
+  const first = await hook("pre-tool", edit(S, "slow/a.txt"), via);
+  await t.test("a check without an answer says so and does not stop the edit", () => {
+    assert.match(JSON.parse(first.stdout).systemMessage, /slow\/a\.txt was not compared/u);
+    const state = JSON.parse(readFileSync(join(DATA, "team", "sessions", "sessSLOW-2323.json"), "utf8"));
+    assert.ok(state.unreachableUntil - Date.now() <= 10_000, "back within ten seconds, not a minute");
+  });
+  const file = join(DATA, "team", "sessions", "sessSLOW-2323.json");
+  const later = () => writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), unreachableUntil: 0 }));
+  later();
+  await t.test("the user is told once, not at every edit", async () => assert.equal((await hook("pre-tool", edit(S, "slow/b.txt"), via)).stdout.trim(), ""));
+  later();
+  mode = "busy";
+  await t.test("a busy Space is asked again, so the note about the edit is there", async () => {
+    assert.equal((await hook("pre-tool", edit(S, "slow/c.txt"), via)).stdout.trim(), "");
+    assert.equal(busy, 2);
+    assert.ok(Object.values(JSON.parse(readFileSync(file, "utf8")).leases).some((l) => l.rel === "slow/c.txt"));
+  });
+});
+
+test("S21 a session that edited many files over a slow connection releases them all, and the next one is not stopped", async (t) => {
+  const front = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    await new Promise((r) => setTimeout(r, 150));
+    const headers = { ...req.headers };
+    for (const h of ["host", "connection", "content-length", "transfer-encoding"]) delete headers[h];
+    const answer = await fetch(`${API}${req.url}`, { method: req.method, headers, ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}) });
+    res.writeHead(answer.status, { "Content-Type": answer.headers.get("content-type") ?? "text/plain", ...(answer.headers.get("etag") ? { ETag: answer.headers.get("etag") } : {}) });
+    res.end(Buffer.from(await answer.arrayBuffer()));
+  });
+  await new Promise((r) => front.listen(0, "127.0.0.1", r));
+  t.after(() => { front.closeAllConnections(); front.close(); });
+  const M = session(repo, "sessMANY-2424");
+  const names = Array.from({ length: 14 }, (_, i) => `many/${i}.txt`);
+  for (const name of names) await hook("pre-tool", edit(M, name));
+  await hook("session-end", { ...M, hook_event_name: "SessionEnd", reason: "exit" }, { MIRABASE_API_URL: `http://127.0.0.1:${front.address().port}` });
+  await t.test("every lease is released", () => {
+    assert.deepEqual(names.filter((name) => JSON.parse(fake.read(SPACE, leasePath(name)).text).released !== true), []);
+  });
+  await t.test("a lease of one's own that ran out without a release stops nobody's own next session, but still a colleague's", async () => {
+    const path = leasePath("many/0.txt");
+    const lease = JSON.parse(fake.read(SPACE, path).text);
+    const at = new Date(Date.now() - 60_000).toISOString();
+    fake.put(SPACE, path, JSON.stringify({ ...lease, released: false, last_edit_at: at, expires: at }), "prn_worker");
+    assert.equal((await hook("pre-tool", edit(session(repo, "sessNEXT-2525"), "many/0.txt"))).stdout.trim(), "");
+    const other = leasePath("many/1.txt", "amy@elsewhere");
+    fake.put(SPACE, other, JSON.stringify({ ...lease, path: "many/1.txt", instance: "amy@elsewhere", released: false, last_edit_at: at, expires: at }), "prn_other");
+    assert.match((await hook("pre-tool", edit(session(repo, "sessNEXT-2525"), "many/1.txt"))).stdout, /amy@elsewhere/u);
   });
 });
 

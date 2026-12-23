@@ -420,9 +420,12 @@ async function joinTeam(opts) {
   }
 
   const readers = members.rows?.length;
+  // Such a member cannot write the notes that others look at: they lie outside the folder.
+  const folder = typeof space.write_root === "string" ? space.write_root : undefined;
   const readOnly = space.access_role === "viewer" || !(from.who.effective_capabilities ?? []).includes("knowledge:write");
   say(`Joined: you are ${person} (${result.agent.instance}) in "${spaceName(space)}"${readers ? `, ${readers} member${readers === 1 ? "" : "s"}` : ""}. On in this folder: shared memory, what others change${readOnly ? "" : ", a warning when two people edit one file"}.`);
   if (readOnly) say("This key can only read: your notes and edits are not shared.");
+  else if (folder !== undefined) say(`You write only in ${folder}. You are warned about other people's edits, but they are not told which files you edit, and no note is left when a session ends: tell them yourself.`);
   else if (readers !== 1) say("Members can see your name here, the files you edit, and a note per session with your first request and last reply. MIRABASE_HANDOFF=off leaves the note out. Whole conversations are not shared.");
   say(`Start a new session here to use it.${codex ? " Codex: start it with `mirabase-team run -- codex`, and accept its hooks when it asks." : ""}`);
   if (unnamed) warn(`your name does not fit in letters and digits, so you are shown as ${person}. Run this again with --name <short name> to change it.`);

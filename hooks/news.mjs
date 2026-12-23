@@ -14,7 +14,7 @@
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { oneLine, request, spacePath } from "./team.mjs";
+import { oneLine, request, SLOW_BACKOFF_MS, spacePath } from "./team.mjs";
 
 const LINES = 3;
 const CHARS = 600;
@@ -141,6 +141,10 @@ async function lineOf(config, item) {
   if (item.memory === undefined) return `- ${author(row)} ${VERBS[row.op]} ${oneLine(row.path)}${when(row.created_at)}`;
   const result = await request(config, "GET", `/v2/memories/${encodeURIComponent(item.memory)}`, { timeoutMs: BUDGET_MS });
   const memory = result.json;
+  // No answer in time is not the same as "not for you": the cursor has moved on, so this is the only time it is said.
+  if (!result.ok && item.guess !== true && (result.status === 0 || result.status === 409 || result.status === 429 || result.status >= 500)) {
+    return `- ${author(row)} ${VERBS[row.op]} a memory${when(row.created_at)}: its text could not be read in time, see mira.activity`;
+  }
   if (!result.ok || typeof memory?.text !== "string" || memory.status !== "confirmed" || memory.scope !== "project") return undefined;
   const verb = row.op === "create" ? "saved" : VERBS[row.op];
   return `- ${author(row)} ${verb} a memory${when(row.created_at)}: ${oneLine(memory.text, MEMORY_CHARS)}`;
@@ -177,7 +181,8 @@ export async function checkNews(config, sid, { everyMs = 0 } = {}) {
     if (!result.ok || !Array.isArray(result.json?.data) || typeof result.json.cursor !== "string") {
       if (page > 0) break;
       const refused = [401, 403, 404].includes(result.status);
-      save(config, sid, { ...state, checkedAt: now, quietUntil: Date.now() + (refused ? REFUSED_BACKOFF_MS : BACKOFF_MS) });
+      const wait = refused ? REFUSED_BACKOFF_MS : result.error === "TimeoutError" ? SLOW_BACKOFF_MS : BACKOFF_MS;
+      save(config, sid, { ...state, checkedAt: now, quietUntil: Date.now() + wait });
       return "";
     }
     collect(state, result.json.data, items);

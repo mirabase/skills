@@ -3,6 +3,7 @@
 // MIRABASE_SPACE set. The hooks run as Claude Code runs them, against the fake API. Nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -143,6 +144,32 @@ test("a slow or failing server costs at most 1.5 seconds once, and says nothing"
   }
 });
 
+test("a memory whose text does not come in time is still mentioned", async () => {
+  const { server, url } = await open({ memoryEvents: true });
+  // In front of the fake API: everything answers, except the text of a memory.
+  const front = createServer(async (req, res) => {
+    if (req.url.startsWith("/v2/memories/")) return;
+    const headers = { ...req.headers };
+    for (const h of ["host", "connection", "content-length", "transfer-encoding"]) delete headers[h];
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const answer = await fetch(`${url}${req.url}`, { method: req.method, headers, ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}) });
+    res.writeHead(answer.status, { "Content-Type": answer.headers.get("content-type") ?? "text/plain" });
+    res.end(Buffer.from(await answer.arrayBuffer()));
+  });
+  await new Promise((r) => front.listen(0, "127.0.0.1", r));
+  try {
+    const via = { MIRABASE_API_URL: `http://127.0.0.1:${front.address().port}` };
+    await prompt(via);
+    server.remember(TEAM, "We ship on Friday.", "prn_bo");
+    assert.match(text(await prompt(via)), /- Bo saved a memory \([^)]+\): its text could not be read in time, see mira\.activity/u);
+  } finally {
+    front.closeAllConnections();
+    front.close();
+    await server.close();
+  }
+});
+
 test("an expired cursor starts again from now and says so", async () => {
   await start();
   fake.put(TEAM, "/docs/old.md", "x", "prn_bo");
@@ -232,6 +259,21 @@ const transcript = (words) => {
   return path;
 };
 const saved = (words) => fake.ingested.filter((i) => i.text.includes(words)).map((i) => i.space);
+
+test("the team's memories stay in the context when a handoff or a lease is among the hits", async () => {
+  const { server, url } = await open();
+  try {
+    server.remember(TEAM, "Version 2 launches on 14 January.", "prn_bo");
+    server.put(TEAM, "/handoffs/bo/2026.md", "When does version 2 launch?", "prn_bo");
+    server.put(TEAM, "/docs/launch.md", "The launch checklist for version 2.", "prn_bo");
+    const seen = text(await hook("user-prompt", { prompt: "When does version 2 launch?" }, { MIRABASE_API_URL: url }));
+    assert.match(seen, /Version 2 launches on 14 January\./u);
+    assert.match(seen, /launch checklist/u);
+    assert.doesNotMatch(seen, /\/handoffs\//u);
+  } finally {
+    await server.close();
+  }
+});
 
 test("a conversation is not saved where others can read it", async () => {
   const shared = await start();
