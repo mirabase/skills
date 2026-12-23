@@ -31,7 +31,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 
 import { redactSecrets } from "./experience.mjs";
-import { addressProblem, spaceText, VERSION } from "./mirabase.mjs";
+import { addressProblem, MEMORY_MAY_BE_PARTIAL, spaceText, VERSION } from "./mirabase.mjs";
 
 export const AGENT_FILE = join(".mirabase", "agent.json");
 export const DEFAULT_API_URL = "https://api.mirabase.io";
@@ -1598,7 +1598,7 @@ export async function teamStart(config, sid, whoPromise) {
   const blocks = [
     ...(leaseLines.length ? [`## Files other sessions on your checkout or branch are editing or just edited\n\n${leaseLines.join("\n")}\nTell the user before you change these files.`] : []),
     ...(mineText ? [`## Your last handoff (${spaceText(mine.path)})\n\n${mineText}`] : []),
-    ...(remembered ? [`## What Mirabase remembers\n\n${remembered}`] : []),
+    ...(remembered ? [`## What Mirabase remembers\n\n${MEMORY_MAY_BE_PARTIAL}\n\n${remembered}`] : []),
     ...(othersText.length ? [`## Other agents' recent handoffs\n\n${othersText.map((o) => (o.text ? `### ${spaceText(o.path)}\n${o.text}` : `- ${spaceText(o.path)} (read it with mira.files.read)`)).join("\n\n")}`] : []),
     ...(changes.length ? [`## Changed by others in the last 3 days\n\n${changes.join("\n")}`] : []),
     ...(elsewhere.length ? [`## Being edited on other branches or worktrees (for reference; merging handles these)\n\n${elsewhere.join("\n")}`] : []),

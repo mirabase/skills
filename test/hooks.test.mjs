@@ -298,6 +298,8 @@ test("session start prints what is remembered and what changed lately, as refere
     "",
     "## What Mirabase remembers",
     "",
+    "This may not be all of it: what is not listed here can still be found with mira.context.",
+    "",
     "# Memory",
     "",
     "- (decision) Releases ship on Thursdays.",

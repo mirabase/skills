@@ -336,7 +336,7 @@ test("the team's memory is in the session start, before the notes of others", as
   fake.put(DESIGN, "/.mirabase/memory/MEMORY.md", "# Memory\n\n- (decision) The launch date is 21 January\n");
   fake.put(DESIGN, "/handoffs/zed@1111.web/2026-12-24-abcd1234.md", "## Open items\nzed's open item\n");
   const text = (await hook(amy, "session-start", { session_id: "sessMEMORY", source: "startup" })).stdout;
-  assert.match(text, /## What Mirabase remembers\n\n# Memory\n\n- \(decision\) The launch date is 21 January/u);
+  assert.match(text, /## What Mirabase remembers\n\nThis may not be all of it: [^\n]+\n\n# Memory\n\n- \(decision\) The launch date is 21 January/u);
   assert.ok(text.indexOf("launch date is 21") < text.indexOf("zed's open item"));
   assert.ok(text.length <= 9_000);
 });
