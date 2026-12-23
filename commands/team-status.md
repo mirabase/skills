@@ -10,4 +10,4 @@ Run the plugin's setup command with the Bash tool, exactly as written:
 node "${CLAUDE_PLUGIN_ROOT}/bin/mirabase-team.mjs" status $ARGUMENTS
 ```
 
-Report what it printed in a few lines: the Space, role and instance, the address, and any problem it names (no assignment, a key file that is missing or readable by others). It never prints a key; do not read the key file yourself.
+Report what it printed in a few lines: the Space, role and instance, what is read, where saves and this conversation go and who can read them, the address, and any problem it names (no assignment, a key file that is missing or readable by others). It never prints a key; do not read the key file yourself.
