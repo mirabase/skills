@@ -60,7 +60,7 @@ The MCP server's instructions name the scopes this key can write; `mira.whoami` 
 2. Already stored: do nothing and say so. Stored differently: correct it instead.
 3. `mira.memory.remember` with `scope`, `kind`, `text`, and the `space_id` of the Space it belongs in; `account` takes none. The identical statement again returns the existing memory.
 4. It is listed by `mira.memory.list` at once, and appears under `Memory:` in `mira.context` and in search after processing.
-5. 403 for that scope: do not retry with a wider scope. Tell the user; the conversation, sent with `mira.conversation.ingest`, may yield a candidate.
+5. 403 for `project` in a shared Space (a person's key that does not own it): save the same statement there with `mira.text.ingest`, not in another Space, and say it is a note. Any other 403: do not retry with a wider scope. Tell the user; the conversation, sent with `mira.conversation.ingest`, may yield a candidate.
 
 ## Correct
 

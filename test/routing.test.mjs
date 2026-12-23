@@ -121,6 +121,7 @@ test("without an own Space an unclear save is asked about, or not made", () => {
   assert.match(text, /none is chosen for this folder, so nothing was read at session start\./u);
   assert.match(text, /no Space of their own here\. When a save would end in \(5\), ask once where it goes; if nobody can answer, do not save it and say so\./u);
   assert.match(everydayRule(plain, at([design, product], undefined, undefined, { unchosen: true }), true), /in a shared Space, with scope "project"/u);
+  assert.match(everydayRule(plain, at([design, product], undefined, undefined, { unchosen: true }), true), /If the server refuses that memory, save the same statement there with mira\.text\.ingest, not in another Space\.$/u);
 });
 
 test("an own Space that others are in, or that could not be counted, is not called private", () => {

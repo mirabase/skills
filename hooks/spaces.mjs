@@ -120,9 +120,11 @@ export const SAVE_RULE = "When the user settles something that will matter later
 export function everydayRule(config, place, canWrite) {
   if (!config.recall) return undefined;
   const several = (place.spaces?.length ?? 0) > 1;
+  // A person's own key may not keep memories in a Space of somebody else's; an agent's key may.
+  const refused = several || place.readers !== 1 ? " If the server refuses that memory, save the same statement there with mira.text.ingest, not in another Space." : "";
   const how = several
     ? " in a shared Space, with scope \"project\", so the other members get it"
     : place.readers === 1 ? "" : " with scope \"project\", so the other members get it";
-  const save = canWrite && config.captureMode !== "off" ? ` ${SAVE_RULE} Use mira.memory.remember${several ? ":" : ""}${how}.` : "";
+  const save = canWrite && config.captureMode !== "off" ? ` ${SAVE_RULE} Use mira.memory.remember${several ? ":" : ""}${how}.${refused}` : "";
   return `Mirabase: ${LOOK_RULE}${save}`;
 }
