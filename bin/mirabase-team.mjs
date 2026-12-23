@@ -36,7 +36,7 @@ import { createInterface } from "node:readline/promises";
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
   AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, hookShimFile,
-  keyFileProblem, oneLine, personFile, principalsFile, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
+  keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
   spaceFolder, suggestedSpace, teamHome, teamRecordFile, trustedAgent,
 } from "../hooks/team.mjs";
 import { declineSuggestion, findSpacesTyped, readersOf } from "../hooks/routing.mjs";
@@ -345,11 +345,11 @@ async function chooseSpace(found, opts, dir) {
   const named = fromFile === undefined ? undefined : pick(fromFile) ?? fail(`the key file names the Space ${oneLine(fromFile, 80)}, which this key does not reach. It reaches:\n${spaceList(spaces)}`);
   const proposed = suggested === undefined ? undefined : pick(suggested);
   if (named !== undefined && proposed !== undefined && named !== proposed) {
-    fail(`the key file names "${spaceName(named.space)}" and this repository suggests "${spaceName(proposed.space)}". Choose one with --space`);
+    fail(`the key file names ${nameOf(named.space)} and this repository suggests ${nameOf(proposed.space)}. Choose one with --space`);
   }
   if (named !== undefined) return named;
   if (all.length === 1) return all[0];
-  if (!canAsk()) fail(`this key reaches ${all.length} Spaces. Choose the one for this folder with --space:\n${spaceList(spaces)}${proposed ? `\nThis repository suggests "${spaceName(proposed.space)}".` : ""}`);
+  if (!canAsk()) fail(`this key reaches ${all.length} Spaces. Choose the one for this folder with --space:\n${spaceList(spaces)}${proposed ? `\nThis repository suggests ${nameOf(proposed.space)}.` : ""}`);
   say(`Which Space should this folder use?\n${spaceList(spaces)}`);
   const answer = await ask(proposed ? `Space [${spaceName(proposed.space)}]: ` : "Space: ");
   return (answer === "" ? proposed : typed(answer)) ?? fail("no such Space; nothing was changed");
@@ -402,7 +402,7 @@ async function joinTeam(opts) {
   if (dir === homedir()) fail("run this in a project folder, not in your home folder");
   if (opts.no === true) {
     const declined = declineSuggestion(start);
-    say(declined === undefined ? "This folder suggests no Space. Nothing was changed." : `Noted: this folder does not use "${declined}". You are not asked again on this computer, unless the repository suggests another one.`);
+    say(declined === undefined ? "This folder suggests no Space. Nothing was changed." : `Noted: this folder does not use ${quoted(declined, 80)}. You are not asked again on this computer, unless the repository suggests another one.`);
     return;
   }
 
@@ -412,7 +412,7 @@ async function joinTeam(opts) {
   for (const file of files) found.push(await connect(readKeySettings(file), opts));
   const { space, from } = await chooseSpace(found, opts, dir);
   const read = await api(from.apiUrl, from.key, "GET", `/v2/spaces/${encodeURIComponent(space.id)}/tree?path=%2F&limit=1`);
-  if (!read.ok) fail(`"${spaceName(space)}" could not be read with this key (${explain(read)})`);
+  if (!read.ok) fail(`${nameOf(space)} could not be read with this key (${explain(read)})`);
   const members = await pages(from.apiUrl, from.key, `/v2/spaces/${encodeURIComponent(space.id)}/members`);
   const { person, unnamed } = await choosePerson(from.who, opts);
 
@@ -434,7 +434,7 @@ async function joinTeam(opts) {
   // Such a member cannot write the notes that others look at: they lie outside the folder.
   const folder = typeof space.write_root === "string" ? space.write_root : undefined;
   const readOnly = space.access_role === "viewer" || !(from.who.effective_capabilities ?? []).includes("knowledge:write");
-  say(`Joined: you are ${person} (${result.agent.instance}) in "${spaceName(space)}"${readers ? `, ${readers} member${readers === 1 ? "" : "s"}` : ""}. On in this folder: shared memory, what others change${readOnly || !top ? "" : ", a warning when two people edit one file"}.`);
+  say(`Joined: you are ${person} (${result.agent.instance}) in ${nameOf(space)}${readers ? `, ${readers} member${readers === 1 ? "" : "s"}` : ""}. On in this folder: shared memory, what others change${readOnly || !top ? "" : ", a warning when two people edit one file"}.`);
   if (!top) say("This folder is not in a git repository, so you are not warned when two people edit one file here. Files in the Space itself are still protected.");
   if (readOnly) say("This key can only read: your notes and edits are not shared.");
   else if (folder !== undefined) say(`You write only in ${folder}. You are warned about other people's edits, but they are not told which files you edit, and no note is left when a session ends: tell them yourself.`);

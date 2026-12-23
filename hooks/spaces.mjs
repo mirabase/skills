@@ -5,7 +5,7 @@
 // asked for it (MIRABASE_CAPTURE=on). By default it goes to the Space of this session when nobody else is in it, else
 // to the user's own Space when the key reaches one nobody else is in, else nowhere. A member count that could not be
 // read counts as shared.
-import { oneLine, request } from "./team.mjs";
+import { oneLine, quoted, request } from "./team.mjs";
 
 const PAGES = 5;
 
@@ -60,7 +60,7 @@ export async function memberCount(config, space) {
 }
 
 /** How a Space is shown in a sentence: its name, quoted and cut. Its owner wrote it, so it cannot close the quote. */
-export const nameOf = (space, ref) => (space === undefined ? oneLine(ref, 80) : `"${oneLine(space.name ?? space.external_id ?? space.id, 60).replace(/"/gu, "'")}"`);
+export const nameOf = (space, ref) => (space === undefined ? oneLine(ref, 80) : quoted(space.name ?? space.external_id ?? space.id, 60));
 
 /**
  * Where this session reads and writes, and where its conversation goes:

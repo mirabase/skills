@@ -306,8 +306,14 @@ function readJsonFile(path) {
 export function spaceLabel(space, name) {
   const shown = oneLine(name ?? "", 60);
   const ref = oneLine(space, 80);
-  return shown === "" || shown === ref ? ref : `"${shown}" (${ref})`;
+  return shown === "" || shown === ref ? ref : `${quoted(name, 60)} (${ref})`;
 }
+
+/**
+ * Somebody else's words as one quoted token in a sentence of the plugin: on one line, cut, and with no quotation mark or
+ * invisible character of their own, so they cannot end the quote and go on as the plugin's words.
+ */
+export const quoted = (text, max) => `"${oneLine(text, max).replace(/\p{Cf}+/gu, "").replace(/["“”„‟«»〝〞＂]/gu, "'")}"`;
 
 /** Text from the Space, or from a repository, on one line. */
 export function oneLine(text, max = 200) {
