@@ -416,7 +416,7 @@ test("S8 failures do not interrupt the session", async (t) => {
   const none = await hook("session-start", { session_id: "x", cwd: plain });
   await t.test("a settings copy of the hooks in a folder that left the team prints nothing", () => assert.ok(none.code === 0 && none.stdout.trim() === ""));
   const viaPlugin = await runNode([HOOK, "session-start"], { input: { session_id: "x", cwd: plain } });
-  await t.test("outside a team the plugin's own hook behaves as before (not set up)", () => assert.match(viaPlugin.stdout, /Mirabase plugin: not set up/u));
+  await t.test("outside a team the plugin's own hook says that automatic memory is off", () => assert.match(viaPlugin.stdout, /Mirabase plugin: automatic memory is off/u));
   const stepAside = await runNode([HOOK, "session-start"], { input: { session_id: "x", cwd: repo } });
   await t.test("in a team checkout whose hooks are in settings, the plugin's copy steps aside", () => assert.equal(stepAside.stdout, ""));
 });
@@ -613,9 +613,10 @@ test("S14 feature detection falls back on older engines", async (t) => {
       assert.ok(!old.log.some((l) => l.path.endsWith("/activity") && l.query.exclude_actor !== undefined));
       assert.doesNotMatch(ctx(start), /src\/own\.ts/u);
     });
-    const probes = old.log.filter((l) => l.path.endsWith("/changes")).length;
+    const probed = () => old.log.filter((l) => l.path.endsWith("/changes") && l.status === 422).length;
+    const probes = probed();
     await hook("session-start", { ...session(dir, "sessOLD2"), hook_event_name: "SessionStart" });
-    await t.test("the probe result is cached", () => assert.equal(old.log.filter((l) => l.path.endsWith("/changes")).length, probes));
+    await t.test("the probe result is cached", () => assert.equal(probed(), probes));
   } finally {
     await old.close();
   }

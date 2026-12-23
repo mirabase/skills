@@ -1,8 +1,9 @@
 // Mirabase for several agents on one project: the part of the hooks that knows about a team. Imported by mirabase.mjs
 // (the hooks) and by ../bin/mirabase-team.mjs (the setup command). No dependencies, Node 18+.
 //
-// A checkout joins a team through `mirabase-team assign`, which writes two things: `.mirabase/agent.json` in the checkout
-// (Space, role, instance `<role>@<worktree>`, address, key file path; never a key) and a record of the checkout in
+// A checkout joins a team through `mirabase-team join` (one person, their own key) or `mirabase-team assign` (one agent of
+// a role, the role's key). Both write two things: `.mirabase/agent.json` in the checkout
+// (Space, role, instance name, address, key file path; never a key) and a record of the checkout in
 // `checkouts.json` under the team folder on this machine (teamHome()). The hooks act for a team only when both agree:
 // the record is what they trust (address, key file), so an agent.json that arrives with a cloned repository, an archive
 // or a pull request is ignored. The key lives in one file per role, outside the repository, mode 600.
@@ -22,7 +23,7 @@
 // (and for a minute of edits); the key goes only into the Authorization header; text read from the Space is cleaned with
 // spaceText, checked against fixed shapes where it has one, and handed over as untrusted data; text written to the Space,
 // and kept on this machine, is masked with redactSecrets; local files are private to the user (0600 in a 0700 folder).
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -42,6 +43,12 @@ const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Shell tools: Claude Code's Bash, and the names Codex has used for its shell tool. */
 const SHELL_TOOL = /^(Bash|shell|local_shell|exec_command|unified_exec|container\.exec)$/u;
 const LEASE_RECHECK_MS = 5 * 60_000;
+/** A lease is renewed only when less than this is left of it: a write a minute per file used up a team's monthly writes. */
+const LEASE_RENEW_MS = 5 * 60_000;
+const HANDOFF_EVERY_MS = 10 * 60_000;
+/** At Stop, changed files are compared with other sessions' leases at most this often. */
+const OVERLAP_EVERY_MS = 60_000;
+const OVERLAP_FILES = 10;
 /** After a request found the engine unreachable, edits skip the lease check for this long. */
 const UNREACHABLE_BACKOFF_MS = 60_000;
 const LIST_PAGES = 10;
@@ -72,6 +79,10 @@ export const teamRecordFile = (space, env = process.env) => join(teamHome(env), 
 export const principalsFile = (space, env = process.env) => join(teamHome(env), spaceFolder(space), "principals.json");
 /** The checkouts this machine assigned to a team: what the hooks trust, by the checkout's real path. */
 export const checkoutsFile = (env = process.env) => join(teamHome(env), "checkouts.json");
+/** A person's own settings on this machine: the short name they chose, by principal id, and this computer's random mark. */
+export const personFile = (env = process.env) => join(teamHome(env), "person.json");
+/** The role recorded for a checkout a person joined with their own key; its key file is `<Space>/member.env`. */
+export const MEMBER_ROLE = "member";
 /** The stable hook entry point the project settings run; it forwards to the plugin copy named on its command line. */
 export const hookShimFile = (env = process.env) => join(teamHome(env), "bin", "mirabase-hook.mjs");
 
@@ -80,6 +91,51 @@ export function instanceName(role, dir, env = process.env) {
   const from = WORKSPACE_ENV.map((name) => env[name]).find((value) => typeof value === "string" && value.trim() !== "");
   const workspace = String(from ?? basename(dir)).trim().replace(/[^A-Za-z0-9._-]/gu, "-").slice(0, 80) || "checkout";
   return `${role}@${workspace}`;
+}
+
+/**
+ * This computer's mark in instance names: four random hexadecimal digits, made once and kept in the team folder. Not
+ * derived from the host name, so nothing about the computer can be worked out from it.
+ */
+export function machineMark(env = process.env) {
+  const file = personFile(env);
+  const saved = keyFileProblem(file) === undefined ? readJsonFile(file) ?? {} : {};
+  if (typeof saved.machine === "string" && /^[0-9a-f]{4}$/u.test(saved.machine)) return saved.machine;
+  const machine = randomBytes(2).toString("hex");
+  writePrivateJson(file, { ...saved, machine });
+  return machine;
+}
+
+/** The short name kept for a person on this machine, by principal id. */
+export function savedPersonName(principalId, env = process.env) {
+  const name = readJsonFile(personFile(env))?.names?.[principalId];
+  return typeof name === "string" && shortPersonName(name) === name ? name : undefined;
+}
+
+export function savePersonName(principalId, name, env = process.env) {
+  machineMark(env);
+  const saved = readJsonFile(personFile(env)) ?? {};
+  writePrivateJson(personFile(env), { ...saved, names: { ...(saved.names ?? {}), [principalId]: name } });
+}
+
+/**
+ * A person's name as an instance name can carry it: lowercase letters, digits, `.`, `_` and `-`, at most 32. Undefined
+ * when it does not fit (a Chinese name, an emoji): a name with letters dropped would be someone else's.
+ */
+export function shortPersonName(name) {
+  const text = String(name ?? "").normalize("NFKC").trim();
+  if (text === "" || !/^[\x20-\x7e]+$/u.test(text)) return undefined;
+  const short = text.toLowerCase().replace(/[^a-z0-9._-]+/gu, "-").replace(/^[-._]+|[-._]+$/gu, "").slice(0, 32);
+  return short === "" ? undefined : short;
+}
+
+/** The name of a person whose own does not fit and who chose none: distinct, and valid for plugins of any version. */
+export const fallbackPersonName = (principalId) => `member-${createHash("sha256").update(String(principalId)).digest("hex").slice(0, 6)}`;
+
+/** The instance name of a person's checkout, `<person>@<computer>.<folder>`, such as `amy@3f2a.web`. */
+export function personInstanceName(person, dir, env = process.env) {
+  const [, workspace] = instanceName(MEMBER_ROLE, dir, env).split("@");
+  return `${person}@${machineMark(env)}.${workspace.slice(0, 60)}`;
 }
 
 const realOf = (p) => {
@@ -181,7 +237,7 @@ const positive = (value, fallback) => {
 /**
  * The team settings for a hook whose session runs in `cwd`, or undefined when the checkout has not joined a team on
  * this machine. The address and the key file come from this machine's record of the checkout, never from agent.json
- * alone; MIRABASE_API_URL, set by the user, still wins over the address. The role's key file is the only key: when it
+ * alone; MIRABASE_API_URL, set by the user, still wins over the address of a role's checkout. The role's key file is the only key: when it
  * cannot be read the team session has no key (and says so), it does not fall back to MIRABASE_API_KEY.
  */
 export function teamSettings(cwd, env = process.env, host = "claude") {
@@ -199,7 +255,8 @@ export function teamSettings(cwd, env = process.env, host = "claude") {
   } catch (error) {
     keyProblem = error instanceof Error ? error.message : "the key file cannot be read";
   }
-  const apiUrl = String((env.MIRABASE_API_URL ?? "").trim() || r.api_url || DEFAULT_API_URL).replace(/(?<!\/)\/+$/u, "");
+  // A person's key goes only to the address it was checked with when they joined.
+  const apiUrl = String((typeof r.person === "string" ? "" : (env.MIRABASE_API_URL ?? "").trim()) || r.api_url || DEFAULT_API_URL).replace(/(?<!\/)\/+$/u, "");
   const context = (env.MIRABASE_TASK_CONTEXT ?? "").trim().toLowerCase();
   return {
     root: found.root,
@@ -217,6 +274,11 @@ export function teamSettings(cwd, env = process.env, host = "claude") {
     /** `on` or `off` when set; otherwise the context pack follows the conversation-save switch. */
     taskContext: context === "on" || context === "off" ? context : undefined,
     names: readJsonFile(principalsFile(r.space, env)) ?? {},
+    /** Set when a person joined with their own key (`mirabase-team join`). */
+    person: typeof r.person === "string" && r.person !== "" ? r.person : undefined,
+    spaceName: typeof r.space_name === "string" && r.space_name !== "" ? r.space_name : undefined,
+    /** `off` writes no handoff files into the Space. */
+    handoffs: (env.MIRABASE_HANDOFF ?? "on").trim().toLowerCase() !== "off",
   };
 }
 
@@ -232,6 +294,37 @@ function readJsonFile(path) {
     return value !== null && typeof value === "object" ? value : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** How a Space is shown to the agent: its name (written by its owner, so cleaned and cut) and its id. */
+export function spaceLabel(space, name) {
+  const shown = oneLine(name ?? "", 60);
+  const ref = oneLine(space, 80);
+  return shown === "" || shown === ref ? ref : `"${shown}" (${ref})`;
+}
+
+/** Text from the Space, or from a repository, on one line. */
+export function oneLine(text, max = 200) {
+  const line = spaceText(String(text ?? "")).replace(/[\s\u2028\u2029]+/gu, " ").trim();
+  return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+/**
+ * The Space a repository suggests in `.mirabase/project.json` (`{"space": "<name>"}`), or undefined. Only shown: which
+ * Space a checkout uses is decided on this machine by `mirabase-team join`, never by a file that came with a clone.
+ */
+export function suggestedSpace(dir) {
+  if (typeof dir !== "string" || dir === "") return undefined;
+  let at = resolve(dir);
+  for (;;) {
+    if (at !== homedir()) {
+      const value = readJsonFile(join(at, ".mirabase", "project.json"));
+      if (value !== undefined) return typeof value.space === "string" && oneLine(value.space, 80) !== "" ? oneLine(value.space, 80) : undefined;
+    }
+    const up = dirname(at);
+    if (existsSync(join(at, ".git")) || up === at) return undefined;
+    at = up;
   }
 }
 
@@ -678,6 +771,11 @@ export function loadState(config, sid) {
   return {
     leases: state.leases ?? {}, touched: state.touched ?? {}, prompted: Boolean(state.prompted), packIds: state.packIds ?? [],
     warned: state.warned ?? {}, unreachableUntil: typeof state.unreachableUntil === "number" ? state.unreachableUntil : 0,
+    // `refused`: lease files the Space did not let this session write; `refusedTold`: the user was told once.
+    refused: state.refused ?? {}, refusedTold: Boolean(state.refusedTold),
+    // `alone`: nobody else is in this Space, so there is nobody to warn.
+    alone: Boolean(state.alone), overlaps: Array.isArray(state.overlaps) ? state.overlaps : [],
+    overlapAt: typeof state.overlapAt === "number" ? state.overlapAt : 0,
   };
 }
 export const saveState = (config, sid, state) => writeAtomic(stateFile(config, sid), state);
@@ -935,8 +1033,11 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
   if (unlock === undefined) return { skipped: true, status: 0 };
   try {
     const team = config.team;
+    if (!team.handoffs) return { skipped: true, status: 0, conflicts: 0 };
     const state = loadState(config, sid);
     const saved = loadHandoff(config, sid);
+    // A person's session writes at most every ten minutes; what is newer goes with the compaction or the end.
+    if (team.person !== undefined && !draft && !ended && saved.path !== undefined && Date.now() - (saved.writtenAt ?? 0) < HANDOFF_EVERY_MS) return { skipped: true, path: saved.path, status: 0, conflicts: 0 };
     // A session that edited nothing and said nothing (it failed to start, or only answered a question) leaves no handoff.
     if (saved.path === undefined && Object.keys(state.touched).length === 0 && !String(saved.lastMessage ?? "").trim()) return { skipped: true, status: 0, conflicts: 0 };
     const body = handoffMarkdown(config, sid, state, saved, { draft, ended });
@@ -956,7 +1057,7 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
       const etag = head.etag ?? (head.json?.latest_version_id ? `"${head.json.latest_version_id}"` : undefined);
       if (etag) result = await put({ "If-Match": etag });
     }
-    if (result.ok) saveHandoff(config, sid, { ...saved, path, etag: result.etag, digest });
+    if (result.ok) saveHandoff(config, sid, { ...saved, path, etag: result.etag, digest, writtenAt: Date.now() });
     else teamNote(config, `handoff write answered HTTP ${result.status}`);
     return { path, status: result.status, conflicts, ok: result.ok };
   } finally {
@@ -1020,6 +1121,8 @@ function leaseBody(config, sid, g, rel, extra = {}) {
 
 const leaseUrl = (config, path) => fileUrl(config, path, `&metadata=${encodeURIComponent(JSON.stringify({ type: "lease" }))}&memory_exclude=true`);
 const putLease = (config, path, body, headers) => request(config, "PUT", leaseUrl(config, path), { raw: body, headers, contentType: "application/json" });
+const leaseEnd = (config) => new Date(Date.now() + config.team.leaseMinutes * 60_000).toISOString();
+const leaseLeft = (expires) => (isTime(expires) ? Date.parse(expires) - Date.now() : 0);
 const leaseActive = (l) => !l.released && Date.parse(l.expires) > Date.now();
 const recentlyEdited = (config, l) => Boolean(l.last_edit_at) && minutesAgo(l.last_edit_at) <= config.team.recentMinutes;
 /** The lease of an earlier session of this same instance in this same checkout that ended: a predecessor, not a rival. */
@@ -1099,12 +1202,18 @@ async function checkLease(config, sid, g, rel, state, counters, { checkOnly = fa
     const ownNode = folder.nodes.find((n) => n.path === own);
     const ownRead = folder.read.find((r) => r.node.path === own);
     if (ownRead?.lease && ownRead.lease.session !== me && leaseActive(ownRead.lease)) return undefined;
+    if (state.refused[own] !== undefined) return undefined;
+    // Still mine with time left: the check above was all this edit needed.
+    if (held && ownRead?.lease?.session === me && leaseLeft(ownRead.lease.expires) > LEASE_RENEW_MS) {
+      state.leases[own] = { ...held, etag: ownRead.etag, at: Date.now(), expires: ownRead.lease.expires };
+      return undefined;
+    }
     const etag = ownRead?.etag ?? ownNode?.etag;
     const since = ownRead?.lease?.session === me ? ownRead.lease.since : nowIso();
-    const result = await putLease(config, own, leaseBody(config, sid, g, rel, { since }), etag ? { "If-Match": etag } : { "If-None-Match": "*" });
+    const result = await putLease(config, own, leaseBody(config, sid, g, rel, { since, last_edit_at: nowIso() }), etag ? { "If-Match": etag } : { "If-None-Match": "*" });
     counters.requests += 1;
     if (result.ok) {
-      state.leases[own] = { rel, etag: result.etag, at: Date.now(), since };
+      state.leases[own] = { rel, etag: result.etag, at: Date.now(), since, expires: leaseEnd(config) };
       if (etag) return undefined;
       // A first claim: another instance may have created its own lease file at the same moment (each create succeeds,
       // they are different files), so the folder is read once more and both sessions see each other.
@@ -1117,8 +1226,11 @@ async function checkLease(config, sid, g, rel, state, counters, { checkOnly = fa
       continue;
     }
     // A member in proposal mode may not change a file another principal created (403 proposal_required): only when two
-    // principals use one instance name. Recorded; the edit goes ahead.
-    if (result.status === 403) counters.blocked = true;
+    // principals use one instance name. A key that may only read is refused too. The edit goes ahead; the user is told once.
+    if (result.status === 403) {
+      counters.blocked = true;
+      state.refused[own] = Date.now();
+    }
     return undefined;
   }
   return undefined;
@@ -1137,6 +1249,9 @@ function leaseText(conflicts, mode, host) {
   return `${facts} The change was stopped before anything was written. Tell the user which file and which session, and ask whether to go on. Only if the user agrees, run the same ${host === "codex" ? "change" : "tool call"} again, unchanged: only that is let through, and any other change to this file is stopped again. Do not work around this with another tool.`;
 }
 
+/** Said once a session when the Space refuses this session's lease (HTTP 403). */
+export const REFUSED_CLAIM = "Mirabase: others will not see that you are editing this file, because the Space refused the note about it (HTTP 403). The edit itself is not affected.";
+
 /**
  * PreToolUse: the lease check before a change. Returns the hook's output object, or undefined to print nothing.
  *
@@ -1153,7 +1268,7 @@ export async function beforeEdit(config, input) {
   const targets = toolTargets(input, base);
   if (targets.write.length + targets.discard.length + targets.discardAll.length === 0) return undefined;
   const state = loadState(config, sid);
-  if (state.unreachableUntil > Date.now()) return undefined;
+  if (state.alone || state.unreachableUntil > Date.now()) return undefined;
   const g = gitInfo(config.team.root);
   const relOf = (p) => repoRelative(g.top, isAbsolute(p) ? p : resolve(base, p));
   const writes = [...new Set(targets.write.map(relOf).filter(Boolean))];
@@ -1195,13 +1310,17 @@ export async function beforeEdit(config, input) {
       state.warned[key] = { session: c.rival.session, at: Date.now(), calls: [...earlier, call].slice(-8) };
     }
   }
+  const unseen = counters.blocked && !state.refusedTold ? REFUSED_CLAIM : "";
+  if (unseen !== "") state.refusedTold = true;
   saveState(config, sid, state);
   const me = shortSession(sid);
   metric(config, { event: "pre-tool", host: config.team.host, session: me, instance: config.team.instance, tool: targets.shell ? "shell" : "edit", paths: checks.length, ms: Date.now() - t0, requests: counters.requests, warned: conflicts.length > 0, conflicts412: counters.conflicts, lease_blocked_403: counters.blocked, unreachable: Boolean(config.down), mode });
   if (counters.blocked) teamNote(config, `lease write refused (403) session=${me}`);
-  if (conflicts.length === 0) return undefined;
+  if (conflicts.length === 0) {
+    return unseen === "" ? undefined : { systemMessage: unseen };
+  }
   teamNote(config, `lease ${mode} session=${me}`);
-  const text = leaseText(conflicts, mode, config.team.host);
+  const text = [leaseText(conflicts, mode, config.team.host), unseen].filter(Boolean).join(" ");
   const output = { hookEventName: "PreToolUse", additionalContext: text };
   if (mode !== "warn") {
     output.permissionDecision = mode === "ask" ? "ask" : "deny";
@@ -1210,7 +1329,7 @@ export async function beforeEdit(config, input) {
   return { systemMessage: text, hookSpecificOutput: output };
 }
 
-/** PostToolUse: records the file as edited and extends this session's lease, at most once a minute per file. */
+/** PostToolUse: records the file as edited and extends this session's lease when less than five minutes of it are left. */
 export async function afterEdit(config, input) {
   const sid = typeof input.session_id === "string" ? input.session_id : "nosession";
   const paths = editedPaths(input);
@@ -1225,9 +1344,9 @@ export async function afterEdit(config, input) {
     state.touched[rel] = { edits: (state.touched[rel]?.edits ?? 0) + 1, at: nowIso() };
     const own = leaseFile(scope, rel, config.team.instance);
     const held = state.leases[own];
-    if (offline || config.down || !held || Date.now() - (held.renewed ?? 0) <= 60_000) continue;
+    if (offline || config.down || !held || leaseLeft(held.expires) > LEASE_RENEW_MS) continue;
     const result = await putLease(config, own, leaseBody(config, sid, g, rel, { since: held.since ?? nowIso(), last_edit_at: nowIso() }), { "If-Match": held.etag });
-    if (result.ok) state.leases[own] = { ...held, etag: result.etag, renewed: Date.now(), at: Date.now() };
+    if (result.ok) state.leases[own] = { ...held, etag: result.etag, at: Date.now(), expires: leaseEnd(config) };
     else if (result.status === 412) {
       metric(config, { event: "post-tool", session: shortSession(sid), conflicts412: 1 });
       delete state.leases[own];
@@ -1235,6 +1354,31 @@ export async function afterEdit(config, input) {
   }
   if (config.down) state.unreachableUntil = Date.now() + UNREACHABLE_BACKOFF_MS;
   saveState(config, sid, state);
+}
+
+/**
+ * Stop: changed files that another session is also editing, as one line for the user, or "". An edit made by a script is
+ * not seen before it happens, so this compares `git status` with the other sessions' leases afterwards: a report, not
+ * prevention. Each file and session is reported once.
+ */
+export async function overlapReport(config, sid) {
+  const state = loadState(config, sid);
+  if (state.alone || state.unreachableUntil > Date.now() || Date.now() - state.overlapAt < OVERLAP_EVERY_MS) return "";
+  const g = gitInfo(config.team.root);
+  const dirty = g.top ? gitStatusPaths(g.top, OVERLAP_FILES).filter((p) => !p.endsWith("/") && !p.includes(" -> ")) : [];
+  if (dirty.length === 0) return "";
+  const scope = leaseScope(g.branch, g.checkout);
+  const me = shortSession(sid);
+  const counters = { requests: 0 };
+  const found = await Promise.all(dirty.map(async (rel) => {
+    const folder = await folderLeases(config, leaseDir(scope, rel), counters);
+    return (folder?.read ?? []).map((r) => r.lease).filter((l) => l && l.path === rel && rival(config, g, me, l)).map((l) => ({ rel, lease: l }));
+  }));
+  const fresh = found.flat().filter((o) => !state.overlaps.includes(`${o.rel}\n${o.lease.session}`));
+  saveState(config, sid, { ...loadState(config, sid), overlapAt: Date.now(), overlaps: [...state.overlaps, ...fresh.map((o) => `${o.rel}\n${o.lease.session}`)].slice(-100) });
+  if (fresh.length === 0) return "";
+  const shown = fresh.slice(0, 3).map((o) => `${oneLine(o.rel, 120)} (${o.lease.instance})`).join(", ");
+  return `Mirabase: also being edited by someone else: ${shown}${fresh.length > 3 ? ` and ${fresh.length - 3} more` : ""}. Compare before you commit.`;
 }
 
 /** SessionEnd: marks the session's leases released (not deleted, so "edited a moment ago" is still seen). */
@@ -1245,7 +1389,7 @@ export async function releaseLeases(config, sid) {
     if (config.down) break;
     const current = await readLease(config, path);
     if (!current.lease || current.lease.session !== shortSession(sid) || !current.etag) continue;
-    await putLease(config, path, leaseBody(config, sid, g, held.rel, { since: current.lease.since, last_edit_at: current.lease.last_edit_at || nowIso(), released: true, expires: nowIso() }), { "If-Match": current.etag });
+    await putLease(config, path, leaseBody(config, sid, g, held.rel, { since: current.lease.since, last_edit_at: state.touched[held.rel]?.at ?? current.lease.last_edit_at ?? nowIso(), released: true, expires: nowIso() }), { "If-Match": current.etag });
   }
   state.leases = {};
   saveState(config, sid, state);
@@ -1282,11 +1426,29 @@ export async function contextPack(config, task, budget, { skip = [] } = {}) {
   return { text: spaceText(text).trim(), packId: result.json.pack_id, tokens: kept.length === items.length ? result.json.tokens_used : Math.ceil(text.length / 4), status: result.status, dropped: items.length - kept.length };
 }
 
-/** Whether the first prompt, and session start, fetch a context pack: MIRABASE_TASK_CONTEXT, else the save switch. */
-export const taskContextOn = (config) => config.recall && (config.team?.taskContext === "on" || (config.team?.taskContext === undefined && config.capture));
+/**
+ * Whether the first prompt, and session start, fetch a context pack (the prompt is sent as the question): in a checkout
+ * that joined a team, or when MIRABASE_SPACE names the Space. MIRABASE_TASK_CONTEXT decides when it is set; otherwise
+ * MIRABASE_CAPTURE=off also turns this off.
+ */
+export const taskContextOn = (config) => {
+  if (!config.recall) return false;
+  const asked = config.team === undefined ? config.taskContext : config.team.taskContext;
+  if (asked !== undefined) return asked === "on";
+  return config.capture && (config.team !== undefined || config.spaceNamed === true);
+};
 
 /** The handoff files under /handoffs, newest first. */
 const byModified = (a, b) => String(b.modified_at ?? b.updated_at ?? "").localeCompare(String(a.modified_at ?? a.updated_at ?? ""));
+
+/** Who this session is and which Space it uses. */
+export function identityLine(config, sid, g = gitInfo(config.team.root)) {
+  const team = config.team;
+  const role = team.person === undefined ? ` (role ${team.role})` : "";
+  const handoff = team.handoffs ? ` The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.` : "";
+  const rule = team.person === undefined ? "" : " Read and write there unless the user names another Space.";
+  return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}, session ${shortSession(sid)}, branch ${g.branch || "-"}.${rule}${handoff}`;
+}
 
 /**
  * The team part of session start: the identity line and the blocks read from the Space. `who` is the promise of the
@@ -1297,7 +1459,7 @@ export async function teamStart(config, sid, whoPromise) {
   const team = config.team;
   const me = shortSession(sid);
   const g = gitInfo(team.root);
-  const identity = `Mirabase team: you are ${team.instance} (role ${team.role}) in Space ${spaceText(team.space)}, session ${me}, branch ${g.branch || "-"}. The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.`;
+  const identity = identityLine(config, sid, g);
   const codex = team.host === "codex";
   const [tree, leaseTree, proposals, memory, who, g2] = await Promise.all([
     listTree(config, "/handoffs", { recursive: true }),
@@ -1404,11 +1566,16 @@ function writeJson(file, value) {
   writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** The repository's `info/exclude`, or undefined outside git. */
+export function excludeFile(dir) {
+  const common = git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  return common ? join(common, "info", "exclude") : undefined;
+}
+
 /** Adds a pattern to the repository's `info/exclude`: this machine only, no `.gitignore` change, no commit. */
 export function excludeLocally(dir, pattern = ".mirabase/") {
-  const common = git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  if (!common) return false;
-  const file = join(common, "info", "exclude");
+  const file = excludeFile(dir);
+  if (file === undefined) return false;
   const text = existsSync(file) ? readFileSync(file, "utf8") : "";
   if (!text.split("\n").includes(pattern)) {
     mkdirSync(dirname(file), { recursive: true });
@@ -1534,6 +1701,9 @@ export function mergeCodexToml(text, apiUrl) {
   return `${kept === "" ? "" : `${kept}\n\n`}${section}`;
 }
 
+/** What a person's record has on top of a role's. */
+const whoOf = (person, spaceName) => ({ ...(person === undefined ? {} : { person }), ...(spaceName === undefined ? {} : { space_name: spaceName }) });
+
 /** The plugin's hook script, as the settings name it. */
 export const pluginHookScript = () => join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "hooks", "mirabase.mjs");
 
@@ -1547,7 +1717,7 @@ export function assignCheckout(options, env = process.env) {
   const top = git(dir, ["rev-parse", "--show-toplevel"]) || dir;
   const role = options.role;
   if (!/^[a-z][a-z0-9_-]{0,31}$/u.test(role)) throw new Error(`a role is lowercase letters, digits, - and _: ${role}`);
-  const instance = options.name ?? instanceName(role, top, env);
+  const instance = options.name ?? (options.person === undefined ? instanceName(role, top, env) : personInstanceName(options.person, top, env));
   if (!INSTANCE_SHAPE.test(instance)) throw new Error(`an instance name may use letters, digits and . _ @ -: ${instance}`);
   const bad = addressProblem(options.apiUrl);
   if (bad !== undefined) throw new Error(`the address ${bad}`);
@@ -1569,15 +1739,16 @@ export function assignCheckout(options, env = process.env) {
     settings_file: settingsName,
     mcp,
     codex: Boolean(options.codex),
-    worktree_role: options.worktreeRole ?? "worker",
+    worktree_role: options.worktreeRole ?? (options.person === undefined ? "worker" : MEMBER_ROLE),
     assigned_at: nowIso(),
     tool: "mirabase-team",
   };
   writeJson(join(top, AGENT_FILE), agent);
-  recordCheckout(top, { space: options.space, role, instance, api_url: options.apiUrl, key_file: keyFile, hooks: hooksMode }, env);
+  recordCheckout(top, { space: options.space, role, instance, api_url: options.apiUrl, key_file: keyFile, hooks: hooksMode, ...whoOf(options.person, options.spaceName) }, env);
   const written = [AGENT_FILE];
   const warnings = [];
-  const excluded = excludeLocally(top);
+  // A person's checkout keeps `.mirabase/project.json` visible to git: the repository may carry it.
+  const excluded = options.person === undefined ? excludeLocally(top) : excludeLocally(top, `/${AGENT_FILE}`);
   // Setup files that git does not track are this machine's: keep them out of `git status` (and of handoffs).
   const excludeIfUntracked = (rel) => {
     if (!tracked(top, rel)) excludeLocally(top, `/${rel}`);
@@ -1648,8 +1819,10 @@ export function inheritAssignment(cwd, env = process.env) {
   if (main === undefined || main.untrusted || main.root !== dirname(common) || main.agent.auto_assign_worktrees === false) return undefined;
   const parent = main.agent;
   const role = typeof parent.worktree_role === "string" && /^[a-z][a-z0-9_-]{0,31}$/u.test(parent.worktree_role) ? parent.worktree_role : "worker";
-  const instance = instanceName(role, top, env);
-  const keyFile = roleKeyFile(main.record.space, role, env);
+  // A worktree of a checkout a person joined is the same person's: their name and their key.
+  const person = role === MEMBER_ROLE && typeof main.record.person === "string" ? main.record.person : undefined;
+  const instance = person === undefined ? instanceName(role, top, env) : personInstanceName(person, top, env);
+  const keyFile = person === undefined ? roleKeyFile(main.record.space, role, env) : main.record.key_file;
   const agent = {
     space: main.record.space,
     role,
@@ -1663,7 +1836,7 @@ export function inheritAssignment(cwd, env = process.env) {
     tool: "mirabase-team",
   };
   writeJson(join(top, AGENT_FILE), agent);
-  recordCheckout(top, { space: main.record.space, role, instance, api_url: main.record.api_url, key_file: keyFile, hooks: parent.hooks }, env);
+  recordCheckout(top, { space: main.record.space, role, instance, api_url: main.record.api_url, key_file: keyFile, hooks: parent.hooks, ...whoOf(person, main.record.space_name) }, env);
   return agent;
 }
 
@@ -1693,6 +1866,7 @@ export function createWorktree(input, env = process.env) {
       dir: path, space: parent.record.space, role, apiUrl: parent.record.api_url ?? DEFAULT_API_URL,
       hooks: parent.agent.hooks, settings: parent.agent.settings_file === "settings.json" ? "shared" : "local", mcp: parent.agent.mcp, codex: parent.agent.codex,
       worktreeRole: parent.agent.worktree_role,
+      ...(role === MEMBER_ROLE && typeof parent.record.person === "string" ? { person: parent.record.person, spaceName: parent.record.space_name, keyFile: parent.record.key_file } : {}),
     }, env);
   }
   return realpathSync(path);

@@ -1,5 +1,12 @@
 #!/usr/bin/env node
-// mirabase-team: sets up several agents to work on one project through one Mirabase Space. No dependencies, Node 18+.
+// mirabase-team: connects this folder to a Mirabase Space that several people or agents share. No dependencies, Node 18+.
+//
+// One person, with the key file they were given:
+//
+//   mirabase-team join   --key-file <file with mode 600> [--space <Space>] [--name <short name>] [--dir <folder>]
+//                        [--api-url <address>] [--hooks settings|plugin] [--no-codex]
+//
+// Several agents in roles, set up by an administrator:
 //
 //   mirabase-team init   --space <Space id or ext:<your id>> --admin-key-file <file> [--roles lead,worker,reviewer,reader]
 //                        [--api-url <address>] [--require-if-match] [--expires-days 90] [--assign lead | --no-assign]
@@ -13,21 +20,27 @@
 //   mirabase-team revoke --role <role> --admin-key-file <file> [--space <Space>]
 //   mirabase-team status [--dir <checkout>]
 //
-// Keys: one per role, in ~/.config/mirabase/team/<Space>/<role>.env, mode 600. The administrator key is read from a file
+// `join` checks the key, the Space and one read before it writes anything, and puts everything back when a write fails.
+//
+// Keys: a person's in ~/.config/mirabase/team/<Space>/member.env, with the address and the Space; one per role, in ~/.config/mirabase/team/<Space>/<role>.env, mode 600. The administrator key is read from a file
 // (or MIRABASE_ADMIN_KEY), used for the setup calls and never written anywhere. No key is printed, except by `key`, which
 // exists to hand the key to the program that reads it and refuses to write to a terminal.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 
 import {
   addressProblem,
 } from "../hooks/mirabase.mjs";
 import {
-  AGENT_FILE, DEFAULT_API_URL, assignCheckout, findAgent, keyFileProblem, principalsFile, readKeyFile, roleKeyFile,
-  spaceFolder, teamHome, teamRecordFile, trustedAgent,
+  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, hookShimFile,
+  keyFileProblem, oneLine, personFile, principalsFile, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
+  spaceFolder, suggestedSpace, teamHome, teamRecordFile, trustedAgent,
 } from "../hooks/team.mjs";
+import { findSpace } from "../hooks/spaces.mjs";
 
 /**
  * The roles and what each gets. `worker` writes in proposal mode: files it creates it changes directly,
@@ -105,8 +118,9 @@ function adminKey(opts) {
   return fail("an administrator key is needed: --admin-key-file <file with mode 600> or MIRABASE_ADMIN_KEY");
 }
 
-function apiUrlOf(opts, fallback) {
-  const url = String((typeof opts["api-url"] === "string" ? opts["api-url"] : "") || process.env.MIRABASE_API_URL || fallback || DEFAULT_API_URL).replace(/(?<!\/)\/+$/u, "");
+/** The address: `--api-url`, else what a key file names (a key goes only where it belongs), else the environment. */
+function apiUrlOf(opts, fallback, own) {
+  const url = String((typeof opts["api-url"] === "string" ? opts["api-url"] : "") || own || process.env.MIRABASE_API_URL || fallback || DEFAULT_API_URL).replace(/(?<!\/)\/+$/u, "");
   const problem = addressProblem(url);
   if (problem !== undefined) fail(`the address ${problem}`);
   return url;
@@ -250,6 +264,172 @@ async function keyStillWorks(apiUrl, file) {
   return who.ok || (who.status !== 401 && who.status !== 403);
 }
 
+// ---------- join ----------
+
+/** The settings of a key file: `MIRABASE_API_KEY`, and optionally `MIRABASE_API_URL` and `MIRABASE_SPACE`. */
+function readKeySettings(file) {
+  let key;
+  try {
+    key = readKeyFile(file);
+  } catch (error) {
+    fail(`--key-file: ${error instanceof Error ? error.message : "cannot be read"}`);
+  }
+  if (key.startsWith("mb_manage_")) fail("this is a management key (mb_manage_…): it sets who can use a Space and cannot read one. Use an access key (mb_live_…)");
+  const value = (name) => new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=\\s*["']?([^"'\\n]*)`, "mu").exec(readFileSync(file, "utf8"))?.[1].trim() || undefined;
+  return { key, apiUrl: value("MIRABASE_API_URL"), space: value("MIRABASE_SPACE") };
+}
+
+/** The key files of people who joined on this machine before. */
+function storedKeyFiles() {
+  const home = teamHome();
+  if (!existsSync(home)) return [];
+  return readdirSync(home).map((name) => join(home, name, `${MEMBER_ROLE}.env`)).filter((file) => existsSync(file));
+}
+
+async function pages(apiUrl, key, path) {
+  const rows = [];
+  let cursor;
+  for (let page = 0; page < 10; page += 1) {
+    const result = await api(apiUrl, key, "GET", `${path}?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (!result.ok || !Array.isArray(result.json?.data)) return { error: result };
+    rows.push(...result.json.data);
+    cursor = result.json.next_cursor;
+    if (!cursor) break;
+  }
+  return { rows };
+}
+
+const canAsk = () => process.stdin.isTTY === true && process.stdout.isTTY === true;
+async function ask(question) {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return (await rl.question(question)).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+/** The Spaces of one key, each with how to connect to it. */
+async function connect(settings, opts) {
+  const apiUrl = apiUrlOf(opts, undefined, settings.apiUrl);
+  const who = await api(apiUrl, settings.key, "GET", "/v2/whoami");
+  if (who.status === 401) fail(`${apiUrl} refused the key: it is wrong, revoked or expired. Ask for a new key file`);
+  if (!who.ok || typeof who.json?.principal?.id !== "string") fail(`${apiUrl} did not answer as Mirabase (${explain(who)})`);
+  const listed = await pages(apiUrl, settings.key, "/v2/spaces");
+  if (listed.error) fail(`the Spaces of this key could not be listed (${explain(listed.error)})`);
+  return { ...settings, apiUrl, who: who.json, spaces: listed.rows.filter((s) => typeof s?.id === "string") };
+}
+
+const spaceName = (space) => oneLine(space.name ?? space.external_id ?? space.id, 60);
+const spaceList = (spaces) => spaces.map((s) => `  ${spaceName(s)}  (${s.external_id ? `ext:${oneLine(s.external_id, 80)}` : s.id})`).join("\n");
+
+/** The one Space this folder will use: named, or the only one. Never guessed. */
+async function chooseSpace(found, opts, dir) {
+  const seen = new Set();
+  const all = found.flatMap((from) => from.spaces.map((space) => ({ space, from }))).filter(({ space, from }) => {
+    const known = seen.has(`${from.apiUrl} ${space.id}`);
+    seen.add(`${from.apiUrl} ${space.id}`);
+    return !known;
+  });
+  if (all.length === 0) fail("this key reaches no Space yet. Ask the person who gave it to you to add you to one");
+  const spaces = all.map((c) => c.space);
+  const pick = (ref) => all.find((c) => c.space === findSpace(spaces, ref));
+  const fromFile = found.length === 1 ? found[0].space : undefined;
+  const suggested = suggestedSpace(dir);
+  if (typeof opts.space === "string") return pick(opts.space) ?? fail(`this key does not reach a Space called ${oneLine(opts.space, 80)}. It reaches:\n${spaceList(spaces)}`);
+  const named = fromFile === undefined ? undefined : pick(fromFile) ?? fail(`the key file names the Space ${oneLine(fromFile, 80)}, which this key does not reach. It reaches:\n${spaceList(spaces)}`);
+  const proposed = suggested === undefined ? undefined : pick(suggested);
+  if (named !== undefined && proposed !== undefined && named !== proposed) {
+    fail(`the key file names "${spaceName(named.space)}" and this repository suggests "${spaceName(proposed.space)}". Choose one with --space`);
+  }
+  if (named !== undefined) return named;
+  if (all.length === 1) return all[0];
+  if (!canAsk()) fail(`this key reaches ${all.length} Spaces. Choose the one for this folder with --space:\n${spaceList(spaces)}${proposed ? `\nThis repository suggests "${spaceName(proposed.space)}".` : ""}`);
+  say(`Which Space should this folder use?\n${spaceList(spaces)}`);
+  const answer = await ask(proposed ? `Space [${spaceName(proposed.space)}]: ` : "Space: ");
+  return (answer === "" ? proposed : pick(answer)) ?? fail("no such Space; nothing was changed");
+}
+
+/** The person's short name: given, kept from before, their own when it fits, or asked for once. */
+async function choosePerson(who, opts) {
+  if (typeof opts.name === "string") return { person: shortPersonName(opts.name) ?? fail("--name takes a short name in letters and digits, such as amy") };
+  const saved = savedPersonName(who.principal.id);
+  if (saved !== undefined) return { person: saved };
+  const display = who.principal.display_name ?? who.display_name;
+  const own = shortPersonName(display);
+  if (own !== undefined) return { person: own };
+  if (canAsk()) {
+    const answer = shortPersonName(await ask("A short name for you in letters and digits, shown to teammates (such as amy): "));
+    if (answer !== undefined) return { person: answer };
+  }
+  return { person: fallbackPersonName(who.principal.id), unnamed: true };
+}
+
+/** Remembers files as they are, so a join that fails half-way leaves nothing behind. */
+function snapshot(files) {
+  const before = files.map((file) => ({ file, text: existsSync(file) ? readFileSync(file) : undefined, mode: existsSync(file) ? statSync(file).mode & 0o777 : 0 }));
+  const missing = new Set();
+  for (const file of files) for (let dir = dirname(file); !existsSync(dir); dir = dirname(dir)) missing.add(dir);
+  return () => {
+    for (const { file, text, mode } of before) {
+      if (text === undefined) {
+        if (existsSync(file)) unlinkSync(file);
+      } else if (!readFileSync(file).equals(text)) writeFileSync(file, text, { mode });
+    }
+    for (const dir of [...missing].sort((a, b) => b.length - a.length)) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        // Never made, or something else is in it.
+      }
+    }
+  };
+}
+
+const codexInstalled = () => existsSync(join(process.env.CODEX_HOME || join(homedir(), ".codex"))) || (process.env.PATH ?? "").split(delimiter).some((dir) => dir !== "" && existsSync(join(dir, "codex")));
+
+/** Connects this folder to one Space with a person's own key: checks first, then writes, then says who, where and what. */
+async function joinTeam(opts) {
+  const start = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
+  const dir = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: start, encoding: "utf8" }).stdout?.trim() || start;
+  if (!existsSync(dir)) fail(`${dir} does not exist`);
+  if (dir === homedir()) fail("run this in a project folder, not in your home folder");
+
+  const files = typeof opts["key-file"] === "string" ? [resolve(opts["key-file"])] : storedKeyFiles();
+  if (files.length === 0) fail("--key-file <your key file> is needed: the file with MIRABASE_API_KEY=… that you were given (chmod 600)");
+  const found = [];
+  for (const file of files) found.push(await connect(readKeySettings(file), opts));
+  const { space, from } = await chooseSpace(found, opts, dir);
+  const read = await api(from.apiUrl, from.key, "GET", `/v2/spaces/${encodeURIComponent(space.id)}/tree?path=%2F&limit=1`);
+  if (!read.ok) fail(`"${spaceName(space)}" could not be read with this key (${explain(read)})`);
+  const members = await pages(from.apiUrl, from.key, `/v2/spaces/${encodeURIComponent(space.id)}/members`);
+  const { person, unnamed } = await choosePerson(from.who, opts);
+
+  const keyFile = roleKeyFile(space.id, MEMBER_ROLE);
+  const codex = opts["no-codex"] !== true && codexInstalled();
+  const local = [AGENT_FILE, ".mcp.json", join(".claude", "settings.local.json"), join(".codex", "config.toml"), join(".codex", "hooks.json")].map((rel) => join(dir, rel));
+  const restore = snapshot([...local, excludeFile(dir), keyFile, personFile(), checkoutsFile(), hookShimFile()].filter(Boolean));
+  let result;
+  try {
+    writeSecretFile(keyFile, `MIRABASE_API_KEY=${from.key}\nMIRABASE_API_URL=${from.apiUrl}\nMIRABASE_SPACE=${space.id}\n`);
+    if (!unnamed) savePersonName(from.who.principal.id, person);
+    result = assignCheckout({ dir, space: space.id, spaceName: spaceName(space), role: MEMBER_ROLE, person, apiUrl: from.apiUrl, keyFile, hooks: opts.hooks === "plugin" ? "plugin" : "settings", mcp: "helper", codex });
+  } catch (error) {
+    restore();
+    fail(`could not write the settings, so everything was put back: ${error instanceof Error ? error.message : "error"}`);
+  }
+
+  const readers = members.rows?.length;
+  const readOnly = space.access_role === "viewer" || !(from.who.effective_capabilities ?? []).includes("knowledge:write");
+  say(`Joined: you are ${person} (${result.agent.instance}) in "${spaceName(space)}"${readers ? `, ${readers} member${readers === 1 ? "" : "s"}` : ""}. On in this folder: shared memory, what others change${readOnly ? "" : ", a warning when two people edit one file"}.`);
+  if (readOnly) say("This key can only read: your notes and edits are not shared.");
+  else if (readers !== 1) say("Members can see your name here, the files you edit, and a note per session with your first request and last reply. MIRABASE_HANDOFF=off leaves the note out. Whole conversations are not shared.");
+  say(`Start a new session here to use it.${codex ? " Codex: start it with `mirabase-team run -- codex`, and accept its hooks when it asks." : ""}`);
+  if (unnamed) warn(`your name does not fit in letters and digits, so you are shown as ${person}. Run this again with --name <short name> to change it.`);
+  if (Array.isArray(from.who.principal.roles) && from.who.principal.roles.includes("tenant_admin") && !Array.isArray(from.who.key?.allowed_space_ids)) warn("this key can do everything in the account. Ask for one limited to your Spaces.");
+  for (const w of result.warnings) warn(w);
+}
+
 // ---------- assign ----------
 
 /** The Space for `assign` without `--space`: the main checkout's agent.json, else the only Space set up on this machine. */
@@ -288,6 +468,9 @@ function assign(opts) {
     const problem = keyFileProblem(keyFile);
     if (problem !== undefined) fail(`--key-file: ${problem}`);
   }
+  const usedKeyFile = keyFile ?? roleKeyFile(known.space, role);
+  const missing = keyFileProblem(usedKeyFile);
+  if (missing !== undefined) fail(`${role}: ${missing} (${usedKeyFile}); nothing was changed. Run \`mirabase-team init\` or \`rotate --role ${role}\`, or \`mirabase-team join --key-file <file>\` with a key of your own`);
   const before = trustedAgent(dir);
   if (before?.untrusted) warn(`${before.file} was not assigned on this machine (it may have come with the repository); it is replaced.`);
   const result = assignCheckout({
@@ -303,8 +486,6 @@ function assign(opts) {
   });
   say(`${result.top}: ${result.agent.instance} in Space ${result.agent.space}`);
   say(`wrote ${result.written.join(", ")}${result.excluded ? "; .mirabase/ is excluded from git on this machine" : ""}`);
-  const problem = keyFileProblem(result.agent.key_file);
-  if (problem !== undefined) warn(`${role}: ${problem} (${result.agent.key_file}); run \`mirabase-team init\` or \`rotate --role ${role}\``);
   for (const w of result.warnings) warn(w);
   if (opts.codex === true) say("Codex: start it with `mirabase-team run -- codex` so its MCP server gets MIRABASE_API_KEY.");
 }
@@ -314,8 +495,8 @@ function assign(opts) {
 function checkoutKey(opts) {
   const dir = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
   const found = trustedAgent(dir);
-  if (found === undefined) fail(`${dir} has not joined a team (no ${AGENT_FILE}); run \`mirabase-team assign\``);
-  if (found.untrusted) fail(`${found.file} was not assigned on this machine; run \`mirabase-team assign\` here first`);
+  if (found === undefined) fail(`${dir} has not joined a team (no ${AGENT_FILE}); run \`mirabase-team join\` or \`assign\``);
+  if (found.untrusted) fail(`${found.file} was not assigned on this machine; run \`mirabase-team join\` or \`assign\` here first`);
   const file = typeof found.record.key_file === "string" ? found.record.key_file : roleKeyFile(found.record.space, found.record.role);
   try {
     return readKeyFile(file);
@@ -410,13 +591,13 @@ async function status(opts) {
   say(`whoami: principal ${principal.id}${name ? ` ("${name}")` : ""}, capabilities ${(who.json?.effective_capabilities ?? []).join(" ")}${who.json?.key?.expires_at ? `, key expires ${who.json.key.expires_at}` : ""}`);
 }
 
-const COMMANDS = { init, assign, key, run, rotate, revoke, status, whoami: status };
+const COMMANDS = { join: joinTeam, init, assign, key, run, rotate, revoke, status, whoami: status };
 
 export async function main(argv) {
   const [command, ...rest] = argv;
   const action = COMMANDS[command ?? ""];
   if (action === undefined) {
-    say("usage: mirabase-team init|assign|key|run|rotate|revoke|status [options]  (see the top of this file)");
+    say("usage: mirabase-team join|init|assign|key|run|rotate|revoke|status [options]  (see the top of this file)");
     process.exitCode = command === undefined || command === "--help" || command === "-h" ? 0 : 2;
     return;
   }

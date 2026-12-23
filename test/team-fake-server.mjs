@@ -10,6 +10,11 @@
 //   GET    /v2/spaces/{s}/tree?path=&recursive=&limit=&cursor=   next_cursor paging, not ordered by time
 //   GET    /v2/spaces/{s}/activity?days=&actor_id=&exclude_actor=&session_id=   G2 filters when `features.g2`
 //   GET    /v2/spaces/{s}/changes?cursor=&limit=&actor_id=&exclude_actor=&session_id=
+//          `cursor` left out means from now; a page reads `limit` events before filtering; `ops` 422 without
+//          `features.memoryEvents`; `sp.expiredBefore` makes older cursors 410
+//   GET    /v2/spaces, /v2/spaces/{s}/members              names, external ids, is_default; members with the owner
+//   GET    /v2/memories/{id}                               what `remember()` below saved
+//   POST   /v2/spaces/{s}/ingest                           kept in `ingested`
 //   GET    /v2/spaces/{s}/proposals
 //   POST   /v2/retrieval/context                          keyword scoring, enough to test the flow
 //   admin: POST /v2/principals, PATCH /v2/principals/{id}, POST /v2/api-keys, POST /v2/api-keys/{id}/rotate,
@@ -29,6 +34,8 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
   const principals = new Map();
   const keyIds = new Map();
   const log = [];
+  const memories = new Map();
+  const ingested = [];
   for (const [secret, k] of Object.entries(keys)) {
     k.key_id ??= id("key");
     keyIds.set(k.key_id, secret);
@@ -36,7 +43,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
   }
 
   const space = (s) => {
-    if (!spaces.has(s)) spaces.set(s, { id: s, files: new Map(), changes: [], seq: 0, members: new Map(), require_if_match_for_agents: false });
+    if (!spaces.has(s)) spaces.set(s, { id: s, name: s, files: new Map(), changes: [], seq: 0, members: new Map(), require_if_match_for_agents: false });
     return spaces.get(s);
   };
 
@@ -104,6 +111,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
   const handler = async (req, res) => {
     const url = new URL(req.url, "http://fake");
     const entry = { method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), if_match: req.headers["if-match"], if_none_match: req.headers["if-none-match"], ua: req.headers["user-agent"] };
+    if (server.pause) await new Promise((r) => setTimeout(r, server.pause));
     if (latencyMs) await new Promise((r) => setTimeout(r, latencyMs));
     const origEnd = res.end.bind(res);
     res.end = (...a) => {
@@ -126,6 +134,32 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
         key: { id: key.key_id, prefix: "mb_test", capabilities: key.capabilities, ...(features.g1 ? { key_name: key.name ?? null } : {}), ...(key.allowed_space_ids ? { allowed_space_ids: key.allowed_space_ids } : {}) },
         effective_capabilities: key.capabilities,
       });
+    }
+
+    const reaches = (s) => !key.allowed_space_ids || key.allowed_space_ids.includes(s);
+    if (req.method === "GET" && url.pathname === "/v2/spaces") {
+      const data = [...new Set([...(key.allowed_space_ids ?? []), ...spaces.keys()])].filter(reaches).map(space)
+        .map((s) => ({ id: s.id, name: s.name, ...(s.external_id ? { external_id: s.external_id } : {}), is_default: s.default_of === key.principal_id, access_role: s.default_of === key.principal_id ? "owner" : s.members.get(key.principal_id)?.role ?? "editor" }));
+      return send(res, 200, { data });
+    }
+    const membersRoute = /^\/v2\/spaces\/([^/]+)\/members$/u.exec(url.pathname);
+    if (membersRoute && req.method === "GET") {
+      const s = decodeURIComponent(membersRoute[1]);
+      if (!reaches(s)) return fail(res, 404, "not_found", "space not found");
+      if (features.members === false) return fail(res, 403, "forbidden", "not allowed");
+      return send(res, 200, { data: [...space(s).members].map(([principal_id, m]) => ({ principal_id, ...m })) });
+    }
+    const memoryRoute = /^\/v2\/memories\/([^/]+)$/u.exec(url.pathname);
+    if (memoryRoute && req.method === "GET") {
+      const memory = memories.get(decodeURIComponent(memoryRoute[1]));
+      return memory && reaches(memory.space_id) ? send(res, 200, memory) : fail(res, 404, "not_found", "memory not found");
+    }
+    const ingestRoute = /^\/v2\/spaces\/([^/]+)\/ingest$/u.exec(url.pathname);
+    if (ingestRoute && req.method === "POST") {
+      const s = decodeURIComponent(ingestRoute[1]);
+      if (!reaches(s)) return fail(res, 404, "not_found", "space not found");
+      ingested.push({ space: s, by: key.principal_id, text: JSON.stringify(await json(req)) });
+      return send(res, 202, { id: id("ing") });
     }
 
     // ---------- administration ----------
@@ -307,6 +341,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
       if (e && key.write_mode === "proposal" && e.owner !== key.principal_id && !/handling=proposal/u.test(req.headers.prefer || "")) {
         return fail(res, 403, "proposal_required", "this member writes in proposal mode; send Prefer: handling=proposal to propose the change", { field: "path" });
       }
+      if (key.write_root && !path.startsWith(key.write_root)) return fail(res, 403, "forbidden", "outside the member's write root", { field: "path" });
       const version = { id: id("ver"), bytes, media_type: req.headers["content-type"] || "application/octet-stream", created_at: now(), actor: key.principal_id };
       const created = !e;
       const target = e || { id: id("ent"), path, versions: [], metadata: {}, created_at: version.created_at, memory_exclude: false, owner: key.principal_id };
@@ -372,11 +407,16 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
     if (m[2] === "changes") {
       const keep = actorFilter(res, q, key);
       if (keep === undefined) return undefined;
-      const cursor = Number(q.get("cursor") || 0);
+      if (q.has("ops") && !features.memoryEvents) return fail(res, 422, "validation_error", "unknown query parameter ops", { field: "ops" });
+      if (!q.has("cursor")) return send(res, 200, { data: [], cursor: String(sp.seq), has_more: false });
+      const cursor = Number(q.get("cursor"));
+      if (cursor < (sp.expiredBefore ?? 0)) return fail(res, 410, "cursor_expired", "the cursor is older than the feed keeps");
       const limit = Math.min(Number(q.get("limit") || 100), 100);
-      const data = sp.changes.filter((c) => c.seq > cursor && keep(c)).slice(0, limit)
+      const page = sp.changes.filter((c) => c.seq > cursor).slice(0, limit);
+      const last = page.at(-1)?.seq ?? cursor;
+      const data = page.filter((c) => keep(c) && (features.memoryEvents || !c.op.startsWith("memory_")))
         .map((c) => ({ ...c, ...(features.g1 ? { actor_display_name: nameOf(c.actor_principal_id) } : {}) }));
-      return send(res, 200, { data, cursor: String(data.at(-1)?.seq ?? cursor), has_more: false });
+      return send(res, 200, { data, cursor: String(last), has_more: sp.seq > last });
     }
 
     if (m[2] === "proposals") return send(res, 200, { data: [] });
@@ -387,7 +427,24 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
     handler(req, res).catch((err) => fail(res, 500, "internal", String(err)));
   });
   return {
-    server, spaces, log, principals, keys, keyIds,
+    server, spaces, log, principals, keys, keyIds, ingested,
+    /** Describes a Space: `{ name, external_id, default_of, members: { prn: { role } } }`. */
+    describe(s, { members = {}, ...rest }) {
+      Object.assign(space(s), rest);
+      for (const [principalId, member] of Object.entries(members)) space(s).members.set(principalId, member);
+      return space(s);
+    },
+    /** Saves a memory as another client would: the feed shows a create without a path, and with memory events that too. */
+    remember(s, text, principal = "prn_other", { scope = "project", status = "confirmed" } = {}) {
+      const sp = space(s);
+      const e = { id: id("ent"), path: undefined, versions: [] };
+      memories.set(e.id, { id: e.id, entry_id: e.id, space_id: s, scope, kind: "decision", status, text, created_at: now(), updated_at: now() });
+      if (features.memoryEvents) {
+        record(sp, "memory_created", e, principal);
+        sp.changes.at(-1).memory_id = e.id;
+      } else record(sp, "create", e, principal);
+      return e.id;
+    },
     listen: () => new Promise((r) => server.listen(0, "127.0.0.1", () => r(`http://127.0.0.1:${server.address().port}`))),
     close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }),
     /** Writes a file as another client would. */
