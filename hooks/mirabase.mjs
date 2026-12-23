@@ -2,7 +2,7 @@
 // Mirabase hooks for Claude Code. One file, no dependencies, Node 18+.
 //
 //   node mirabase.mjs session-start   reads the hook JSON on stdin, checks the connection, prints who saves the conversation and what Mirabase remembers
-//   node mirabase.mjs user-prompt     context for the first prompt
+//   node mirabase.mjs user-prompt     what others changed since the last prompt, and context for the first one
 //   node mirabase.mjs stop            saves the conversation once enough new messages have piled up
 //   node mirabase.mjs pre-compact     saves what is not saved yet, before the context is compacted
 //   node mirabase.mjs session-end     the same, when the session ends
@@ -35,6 +35,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { captureAllowed, consentCommand, pendingTask, redactSecrets, sendTask } from "./experience.mjs";
+import { checkNews, EDIT_EVERY_MS, forgetNews, startNews } from "./news.mjs";
 import { captureLine, placeOf, spaceLine } from "./spaces.mjs";
 import * as team from "./team.mjs";
 
@@ -127,6 +128,8 @@ export function settings(env = process.env, host = "claude") {
     capture: capture !== "off",
     /** `on`: the user asked for it. `auto`: only where nobody else can read it. `off`: never. */
     captureMode: capture === "off" ? "off" : capture === "" ? "auto" : "on",
+    /** `off` leaves out what others changed while the session was running. */
+    news: (env.MIRABASE_NEWS ?? "on").trim().toLowerCase() !== "off",
     /** `on` or `off` when set: the context for the first prompt. */
     taskContext: context === "on" || context === "off" ? context : undefined,
     every: Number.isInteger(every) && every > 0 ? every : 20,
@@ -459,9 +462,10 @@ export async function sessionStartText(config, cwd = "", sessionId = "") {
   if (config.apiProblem !== undefined) return connectionNote(config, { state: "unreachable" });
   const unread = { ok: false };
   const checked = connection(config);
-  const [state, place, memory, activity] = await Promise.all([
+  const [state, place, , memory, activity] = await Promise.all([
     checked,
     placeOf(config),
+    startNews(config, sessionId, checked.then((c) => c.who)),
     config.recall ? call(config, "GET", spacePath(config, `files?path=${encodeURIComponent(MEMORY_PATH)}`), { text: true, timeoutMs: 4_000 }).catch(() => unread) : unread,
     config.recall ? call(config, "GET", spacePath(config, "activity?days=3"), { timeoutMs: 4_000 }).catch(() => unread) : unread,
   ]);
@@ -747,7 +751,7 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   const read = config.recall
     ? team.teamStart(config, sessionId, checked.then((state) => state.who ?? null)).catch(() => undefined)
     : Promise.resolve(undefined);
-  const [state, start, place] = await Promise.all([checked, read, placeOf(config)]);
+  const [state, start, place] = await Promise.all([checked, read, placeOf(config), startNews(config, sessionId, checked.then((c) => c.who))]);
   forgetOldRefusals(config);
   rememberConnection(config, sessionId, state);
   if (state.state !== "connected") return connectionNote(config, state);
@@ -776,7 +780,10 @@ function answer(host, eventName, text) {
   else process.stdout.write(`${text}\n`);
 }
 
-/** The first prompt gets a context pack for it (the prompt is sent as the question). */
+/**
+ * Each prompt gets what others changed since the last one (news.mjs; usually nothing), and the first prompt also gets a
+ * context pack for it (the prompt is sent as the question). Both run at the same time.
+ */
 async function promptText(config, input, sessionId) {
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
   const sid = sessionId || "nosession";
@@ -789,7 +796,8 @@ async function promptText(config, input, sessionId) {
     }
   }
   if (config.apiKey === "" || config.apiProblem !== undefined || refusedInSession(config, sessionId)) return "";
-  return firstPromptPack(config, prompt, sid);
+  const [news, pack] = await Promise.all([checkNews(config, sessionId), firstPromptPack(config, prompt, sid)]);
+  return [news, pack].filter(Boolean).join("\n\n");
 }
 
 async function firstPromptPack(config, prompt, sid) {
@@ -915,10 +923,13 @@ async function main(event, args, preset) {
     return;
   }
   if (event === "post-tool") {
+    let news = "";
     try {
       if (config.team && config.apiKey !== "" && config.apiProblem === undefined) await team.afterEdit(config, input);
+      if (!refusedInSession(config, session.sessionId)) news = await checkNews(config, session.sessionId, { everyMs: EDIT_EVERY_MS });
     } finally {
-      codexAck();
+      if (news === "") codexAck();
+      else answer(host, "PostToolUse", news);
     }
     return;
   }
@@ -932,6 +943,7 @@ async function main(event, args, preset) {
       });
     }
     if (event === "session-end" && session.sessionId) {
+      forgetNews(config, session.sessionId);
       if (!config.team) team.forgetSession(config, session.sessionId);
     }
     if (event === "stop") await startTaskCapture(config, session);

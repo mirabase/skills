@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // The plugin's PreToolUse and PostToolUse hooks run on every edit and shell command, and do work only in a checkout set
-// up for a team (`.mirabase/agent.json`, see team.mjs). This gate decides that with node:fs and node:path alone, so a
-// session without a team exits without loading the hook script and its modules; otherwise it hands the input it read
+// up for a team (`.mirabase/agent.json`, see team.mjs), or, after an edit, when five minutes have passed since the
+// session last asked what others changed (news.mjs). This gate decides both with node:fs and node:path alone, so any
+// other session exits without loading the hook script and its modules; otherwise it hands the input it read
 // to mirabase.mjs, which decides everything else as before (whether the team is trusted, whether the project's own
 // settings run the hooks instead).
 //
 // The search is a superset of team.mjs findAgent: it looks for the file in the same folders (up to and including the
 // first one with `.git`), but does not skip the home folder or check the file's contents, so it never stops a hook that
 // findAgent would have run.
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 /** Whether `dir` or a folder above it, up to the repository's top, holds `.mirabase/agent.json`. */
@@ -21,6 +22,22 @@ export function teamFileNear(dir) {
     const up = dirname(at);
     if (up === at) return false;
     at = up;
+  }
+}
+
+/** The same number as EDIT_EVERY_MS in news.mjs. */
+const NEWS_EVERY_MS = 5 * 60_000;
+
+/**
+ * Whether this session keeps a place in the change feed (`news/<session>.json`, written on every check) and has not
+ * asked for five minutes. Claude Code gives a plugin's hooks CLAUDE_PLUGIN_DATA.
+ */
+export function newsDue(sessionId, dataDir = process.env.CLAUDE_PLUGIN_DATA, now = Date.now()) {
+  if (typeof sessionId !== "string" || sessionId === "" || !dataDir) return false;
+  try {
+    return now - statSync(join(dataDir, "news", `${sessionId.replace(/[^A-Za-z0-9._-]/gu, "_").slice(0, 120)}.json`)).mtimeMs >= NEWS_EVERY_MS;
+  } catch {
+    return false;
   }
 }
 
@@ -39,7 +56,7 @@ async function gate(argv) {
   for await (const chunk of process.stdin) raw += chunk;
   const input = parseInput(raw);
   const where = typeof input.cwd === "string" && input.cwd !== "" ? input.cwd : process.cwd();
-  if (!teamFileNear(where)) return;
+  if (!teamFileNear(where) && !(argv[0] === "post-tool" && newsDue(input.session_id))) return;
   const { runHook } = await import("./mirabase.mjs");
   await runHook(argv, input);
 }

@@ -311,7 +311,7 @@ test("session start prints what is remembered and what changed lately, as refere
 test("session start only says who saves the conversation when there is nothing else, and only that the plugin is not set up without a key", async () => {
   // An older deployment has no activity route, and a new Space has no memory file: both are 404.
   assert.deepEqual(await run("session-start", { session_id: "s" }), { code: 0, stdout: `${SAVED_BY_PLUGIN}\n`, stderr: "" });
-  assert.deepEqual(requests.map((request) => request.path).sort(), ["/v2/spaces", "/v2/spaces/default/activity", "/v2/spaces/default/files", "/v2/spaces/default/members", "/v2/whoami"]);
+  assert.deepEqual(requests.map((request) => request.path).sort(), ["/v2/spaces", "/v2/spaces/default/activity", "/v2/spaces/default/changes", "/v2/spaces/default/files", "/v2/spaces/default/members", "/v2/whoami"]);
   requests = [];
   const noKey = await run("session-start", { session_id: "s" }, { MIRABASE_API_KEY: "" });
   assert.deepEqual({ code: noKey.code, stderr: noKey.stderr }, { code: 0, stderr: "" });
