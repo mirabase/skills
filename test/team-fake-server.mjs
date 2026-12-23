@@ -12,7 +12,7 @@
 //   GET    /v2/spaces/{s}/changes?cursor=&limit=&actor_id=&exclude_actor=&session_id=
 //          `cursor` left out means from now; a page reads `limit` events before filtering; `ops` 422 without
 //          `features.memoryEvents`; `sp.expiredBefore` makes older cursors 410
-//   GET    /v2/spaces, /v2/spaces/{s}/members              names, external ids, is_default; members with the owner
+//   GET    /v2/spaces, /v2/spaces/{s}/members              names, external ids, descriptions, is_default (of its owner, like the engine); members with the owner
 //   GET    /v2/memories/{id}                               what `remember()` below saved
 //   POST   /v2/spaces/{s}/ingest                           kept in `ingested`
 //   GET    /v2/spaces/{s}/proposals
@@ -139,9 +139,16 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
     }
 
     const reaches = (s) => !key.allowed_space_ids || key.allowed_space_ids.includes(s);
+    // `default`, once a test says whose default a Space is: the caller's own, else the only one it reaches, else 404.
+    if (/^\/v2\/spaces\/default(?:\/|$)/u.test(url.pathname) && [...spaces.values()].some((s) => s.default_of !== undefined)) {
+      const seen = [...spaces.values()].filter((s) => reaches(s.id) && s.id !== "default");
+      const mine = seen.find((s) => s.default_of === key.principal_id) ?? (seen.length === 1 ? seen[0] : undefined);
+      if (mine === undefined) return fail(res, 404, "not_found", "space not found");
+      url.pathname = url.pathname.replace("/default", `/${mine.id}`);
+    }
     if (req.method === "GET" && url.pathname === "/v2/spaces") {
       const data = [...new Set([...(key.allowed_space_ids ?? []), ...spaces.keys()])].filter(reaches).map(space)
-        .map((s) => ({ id: s.id, name: s.name, ...(s.external_id ? { external_id: s.external_id } : {}), is_default: s.default_of === key.principal_id, ...(key.write_root ? { write_root: key.write_root } : {}), access_role: s.default_of === key.principal_id ? "owner" : s.members.get(key.principal_id)?.role ?? "editor" }));
+        .map((s) => ({ id: s.id, name: s.name, ...(s.external_id ? { external_id: s.external_id } : {}), ...(s.description ? { description: s.description } : {}), is_default: s.default_of !== undefined, ...(key.write_root ? { write_root: key.write_root } : {}), access_role: s.default_of === key.principal_id ? "owner" : s.members.get(key.principal_id)?.role ?? "editor" }));
       return send(res, 200, { data });
     }
     const membersRoute = /^\/v2\/spaces\/([^/]+)\/members$/u.exec(url.pathname);
@@ -434,7 +441,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
   });
   return {
     server, spaces, log, principals, keys, keyIds, ingested,
-    /** Describes a Space: `{ name, external_id, default_of, members: { prn: { role } } }`. */
+    /** Describes a Space: `{ name, external_id, description, default_of, members: { prn: { role } } }`. */
     describe(s, { members = {}, ...rest }) {
       Object.assign(space(s), rest);
       for (const [principalId, member] of Object.entries(members)) space(s).members.set(principalId, member);

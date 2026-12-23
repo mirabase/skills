@@ -23,6 +23,12 @@ export async function listSpaces(config) {
   return spaces;
 }
 
+/**
+ * The user's own Space. `is_default` alone does not say so: it means "the default Space of its owner", so a default
+ * Space that a colleague shares carries it too.
+ */
+export const isOwn = (space) => space?.is_default === true && space.access_role === "owner";
+
 const same = (a, b) => typeof a === "string" && a.normalize("NFKC").trim().toLowerCase() === b.normalize("NFKC").trim().toLowerCase();
 
 /**
@@ -32,7 +38,7 @@ const same = (a, b) => typeof a === "string" && a.normalize("NFKC").trim().toLow
 export function findSpace(spaces, ref) {
   const wanted = String(ref ?? "").trim();
   if (wanted === "") return undefined;
-  if (wanted === "default") return spaces.find((s) => s.is_default === true) ?? (spaces.length === 1 ? spaces[0] : undefined);
+  if (wanted === "default") return spaces.find(isOwn) ?? (spaces.length === 1 ? spaces[0] : undefined);
   const exact = spaces.find((s) => s.id === wanted) ?? spaces.find((s) => typeof s.external_id === "string" && (`ext:${s.external_id}` === wanted || s.external_id === wanted));
   if (exact !== undefined) return exact;
   const named = spaces.filter((s) => same(s.name, wanted));
@@ -80,7 +86,7 @@ export async function placeOf(config) {
   if (config.captureMode === "on") save = here;
   else if (config.captureMode === "auto" && readers === 1) save = here;
   else if (config.captureMode === "auto") {
-    const own = (spaces ?? []).find((s) => s !== current && s.is_default === true && s.access_role === "owner");
+    const own = (spaces ?? []).find((s) => s !== current && isOwn(s));
     if (own !== undefined && (await memberCount(config, own.id)) === 1) save = { space: own.id, name: nameOf(own), readers: 1 };
   }
   return { current, name, readers, others, unchosen, save };
