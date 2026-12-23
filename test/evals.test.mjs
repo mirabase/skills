@@ -177,3 +177,22 @@ test("the live runner plans by default and never calls a model without both appr
   }
   assert.throws(() => parseArgs(["--runs", "0"]), /positive integer/);
 });
+
+test("the cases on which Space to read and write are complete, and most of them stay private or ask", () => {
+  const { spaces, cases } = json("space-cases.json");
+  assert.equal(cases.length, 77);
+  assert.equal(new Set(cases.map((item) => item.id)).size, cases.length);
+  const known = new Set([...Object.keys(spaces), "all"]);
+  for (const item of cases) {
+    assert.ok(item.zh && item.en && item.setup && item.why && item.client, item.id);
+    assert.ok(item.read.every((space) => known.has(space)), item.id);
+    assert.ok(item.write === null || item.write === "account" || known.has(item.write), item.id);
+    assert.ok(["read", "save", "own", "ask", "proposal", "not_saved", "move", "undo"].includes(item.behaviour), item.id);
+    assert.equal(["read", "ask", "not_saved"].includes(item.behaviour) && item.write !== null && item.step === null, false, `${item.id}: nothing is saved before the answer`);
+    if (item.behaviour === "own") assert.ok(["own", "account"].includes(item.write), item.id);
+    if (item.step === 5) assert.ok(["own", "account"].includes(item.write), item.id);
+    // A purpose never chooses the Space where the folder decides, or in a repository that joined nothing.
+    if (item.step === 4) assert.doesNotMatch(item.setup, /folder=|repository/u, item.id);
+  }
+  assert.ok(cases.filter((item) => ["own", "ask", "not_saved"].includes(item.behaviour)).length >= 25);
+});

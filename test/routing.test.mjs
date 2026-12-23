@@ -1,8 +1,8 @@
 // Which Space a session reads and saves in (hooks/spaces.mjs, hooks/routing.mjs), against the fake API. Nothing leaves
 // 127.0.0.1.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
@@ -186,6 +186,42 @@ test("a no to the repository's suggestion is kept for this folder, until it sugg
   assert.equal(openSuggestion(dir, env), "Acme Design");
 });
 
+test("in every case for the plugin, session start tells the agent what it needs to choose the Space", () => {
+  const { spaces: given, cases } = JSON.parse(readFileSync(join(ROOT, "evals", "space-cases.json"), "utf8"));
+  const row = (key) => ({ id: `col_${key}`, name: given[key].name, access_role: given[key].role, is_default: key === "own", ...(given[key].purpose ? { description: given[key].purpose } : {}) });
+  let seen = 0;
+  for (const c of cases.filter((item) => item.client === "claude-code+plugin" && item.not_yet === undefined)) {
+    const reached = Object.keys(given).filter((key) => (key !== "own" || !/no own Space/u.test(c.setup)) && (key !== "pay" || /pay/u.test(c.setup)) && (!/shared only/u.test(c.setup) || key === "shared"));
+    const spaces = reached.map(row);
+    const ownRow = spaces.find((s) => s.is_default);
+    const tied = /folder=([a-z]+)(?!.*not tied)/u.exec(c.setup)?.[1] ?? (/ran join/u.test(c.setup) ? "product" : undefined);
+    const wide = /MIRABASE_SPACE=([a-z]+)/u.exec(c.setup)?.[1];
+    const key = tied ?? wide ?? (ownRow ? "own" : spaces.length === 1 ? reached[0] : undefined);
+    const repo = /repository/u.test(c.setup);
+    const dir = folder(`case-${c.id}`, repo);
+    if (/repository suggests/u.test(c.setup)) {
+      mkdirSync(join(dir, ".mirabase"), { recursive: true });
+      writeFileSync(join(dir, ".mirabase", "project.json"), JSON.stringify({ space: given.product.name }));
+    }
+    const config = { space: key ? `col_${key}` : "default", recall: true, captureMode: "auto", ...(tied ? { team: { person: "amy" } } : {}) };
+    const place = { spaces, current: key && spaces.find((s) => s.id === `col_${key}`), readers: key && given[key].members, own: ownRow, ownReaders: ownRow && 1, others: spaces.map((s) => `"${s.name}"`), unchosen: key === undefined };
+    const canWrite = !/the key can only read/u.test(c.setup);
+    const text = told(config, place, dir, canWrite);
+    const block = spaceListBlock(config, place, dir) ?? "";
+    assert.ok(text.length + block.length < 4_200, `${c.id}: ${text.length + block.length}`);
+    if (spaces.length > 1) assert.ok(text.includes(READ_RULE), c.id);
+    if (!canWrite) assert.doesNotMatch(text, /Where a save goes/u, c.id);
+    if (c.step === 3) assert.ok(text.includes(`joined "${given[c.write].name}" (space_id col_${c.write},`), `${c.id}: ${text}`);
+    if (c.step === 4) assert.ok(block.includes(`purpose: "${given[c.write].purpose}"`) && !text.includes("skip (4)"), c.id);
+    if (c.step === 1 || c.step === 2) assert.ok(block.includes(`(space_id col_${c.write})`), c.id);
+    if (c.step === 5) assert.match(text, /own Space is "Amy" \(space_id col_own, only you\)/u, c.id);
+    if (c.step === 5 && repo) assert.match(text, /skip \(4\)/u, c.id);
+    if (/no own Space/u.test(c.setup) && ["ask", "not_saved"].includes(c.behaviour)) assert.match(text, /if nobody can answer, do not save it|say who can read it and ask first/u, c.id);
+    seen += 1;
+  }
+  assert.ok(seen >= 45, String(seen));
+});
+
 // ---------- the command and the hook ----------
 
 const node = (dir, args, env = {}, input) => new Promise((done) => {
@@ -229,6 +265,16 @@ test("join --no, then no session asks again; status says where things go and who
     const session = await node(work_, [HOOK, "session-start", "--via", "settings"], {}, { session_id: "r2", cwd: work_ });
     assert.match(session.stdout, /this folder joined "Acme Design" \(space_id col_design, 2 members\)/u);
     assert.match(session.stdout, /<mirabase-space-content>[\s\S]*## The Spaces this key reaches\n\n- "Acme Design"/u);
+
+    // Another worktree of a joined repository uses the same Space.
+    const repo = folder("repo");
+    const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo, stdio: "ignore", env: { PATH: process.env.PATH, HOME: join(work, "home"), GIT_CONFIG_NOSYSTEM: "1" } });
+    git("init", "-q");
+    git("commit", "-q", "--allow-empty", "-m", "start");
+    assert.equal((await node(repo, [CLI, "join", "--hooks", "plugin", "--key-file", keyFile, "--space", "Acme Design", "--no-codex"])).code, 0);
+    git("worktree", "add", "-q", "-b", "two", join(work, "repo-two"));
+    const second = await node(join(work, "repo-two"), [HOOK, "session-start"], env, { session_id: "r3", cwd: join(work, "repo-two") });
+    assert.match(second.stdout, /this folder joined "Acme Design" \(space_id col_design, 2 members\)/u, second.stdout + second.stderr);
 
     // A long memory file does not push the closing tag out of what the host shows.
     server.put("col_amy", "/.mirabase/memory/MEMORY.md", "m".repeat(20_000), "prn_amy");
