@@ -19,6 +19,7 @@ MCP endpoint: `<API address>/mcp` (Streamable HTTP), header `Authorization: Bear
 | Client | How |
 | --- | --- |
 | Claude Code with the Mirabase plugin | `export MIRABASE_API_KEY=...`, and for a self-hosted server `export MIRABASE_API_URL=<its address>`, then start Claude Code with the plugin. Its `.mcp.json` and hooks read both from the environment; without the address they talk to Mirabase Cloud. |
+| Claude Code with the plugin, in a team | The person has a key file of their own (mode 600): `/mirabase:team-join --key-file <file>` in the project folder. Never read that file. Browser sign-in connects the tools only; the hooks need the key. |
 | Claude Code without the plugin | A `.mcp.json` entry like the plugin's, with the header `"Authorization": "Bearer ${MIRABASE_API_KEY}"`: Claude Code fills it from the environment, so the key is never written to a file. |
 | Codex | `codex mcp add mirabase --url <API address>/mcp --bearer-token-env-var MIRABASE_API_KEY` (reads the key from the environment), then paste the Mirabase section into the project's `AGENTS.md` |
 | Other MCP clients | A Streamable HTTP server at the URL above with the `Authorization` header. Read the key from an environment variable; never put it in a config file that may be committed. |
