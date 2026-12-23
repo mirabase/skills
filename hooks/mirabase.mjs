@@ -768,6 +768,7 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   // Nobody else is in a person's own Space: there is nobody to warn about an edit.
   const sid = sessionId || "nosession";
   const alone = config.team.person !== undefined && place.readers === 1;
+  team.noteStarted(config, sid);
   if (team.loadState(config, sid).alone !== alone) team.saveState(config, sid, { ...team.loadState(config, sid), alone, aloneAt: Date.now() });
   const identity = start?.identity ?? team.identityLine(config, sessionId);
   const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), identity, everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
@@ -839,6 +840,7 @@ function lastReply(input, transcriptPath) {
 async function teamClose(config, event, input, session) {
   if (config.apiKey === "" || config.apiProblem !== undefined || refusedInSession(config, session.sessionId)) return "";
   const sid = session.sessionId || "nosession";
+  if (event === "session-end") team.noteEnded(config, sid);
   const reply = lastReply(input, session.transcriptPath);
   if (reply !== "") team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), lastMessage: redactSecrets(reply.slice(-4_000)) });
   const planItems = team.planOpenItems(session.transcriptPath);
@@ -846,9 +848,16 @@ async function teamClose(config, event, input, session) {
   const t0 = Date.now();
   const result = await team.writeHandoff(config, sid, { draft: event === "pre-compact", ended: event === "session-end" });
   team.metric(config, { event, host: config.team.host, session: team.shortSession(sid), instance: config.team.instance, ms: Date.now() - t0, handoff_status: result.status, skipped: Boolean(result.skipped), conflicts412: result.conflicts ?? 0 });
-  if (event === "session-end") {
-    await team.releaseLeases(config, sid);
-    team.forgetSession(config, sid);
+  if (event === "session-end" && team.setReleaseAside(config, sid)) {
+    if (config.foreground) await team.releaseLeases(config, sid);
+    else {
+      spawn(process.execPath, [fileURLToPath(import.meta.url), "team-release", ...(config.team.host === "codex" ? ["--host", "codex"] : [])], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env: { ...process.env, MIRABASE_HOOK_SESSION: sid, MIRABASE_HOOK_CWD: session.cwd || process.cwd() },
+      }).unref();
+    }
   }
   return event === "stop" ? team.overlapReport(config, sid) : "";
 }
@@ -870,6 +879,12 @@ async function main(event, args, preset) {
   if (event === "experience-upload") {
     const session = { sessionId: process.env.MIRABASE_HOOK_SESSION ?? "", transcriptPath: process.env.MIRABASE_HOOK_TRANSCRIPT ?? "", cwd: process.env.MIRABASE_HOOK_CWD ?? "" };
     await sendSessionTask(withTeam(config, session.cwd, host), session);
+    return;
+  }
+  if (event === "team-release") {
+    config = withTeam(config, process.env.MIRABASE_HOOK_CWD ?? "", host);
+    config.deadline = Date.now() + team.HOOK_BUDGET_MS[event];
+    if (config.team) await team.releaseLeases(config, process.env.MIRABASE_HOOK_SESSION ?? "");
     return;
   }
   if (event === "upload") {

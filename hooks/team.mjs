@@ -38,7 +38,7 @@ export const DEFAULT_API_URL = "https://api.mirabase.io";
 /** Claude Code shows at most 10,000 characters of a hook's context; Codex's default limit is smaller (about 2,500 tokens). */
 export const START_LIMITS = { claude: 9_000, codex: 6_000 };
 /** How long each hook may spend on requests in total; the host kills the hook at its timeout (15 s and 10 s). */
-export const HOOK_BUDGET_MS = { "session-start": 10_000, "pre-tool": 3_000, "post-tool": 3_000, "user-prompt": 6_000, stop: 7_000, "pre-compact": 7_000, "session-end": 2_500 };
+export const HOOK_BUDGET_MS = { "session-start": 10_000, "pre-tool": 3_000, "post-tool": 3_000, "user-prompt": 6_000, stop: 7_000, "pre-compact": 7_000, "session-end": 2_500, "team-release": 60_000 };
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Shell tools: Claude Code's Bash, and the names Codex has used for its shell tool. */
 const SHELL_TOOL = /^(Bash|shell|local_shell|exec_command|unified_exec|container\.exec)$/u;
@@ -809,6 +809,25 @@ export const saveState = (config, sid, state) => writeAtomic(stateFile(config, s
 export const loadHandoff = (config, sid) => readJsonFile(handoffFile(config, sid)) ?? {};
 export const saveHandoff = (config, sid, value) => writeAtomic(handoffFile(config, sid), value);
 
+const releaseFile = (config, sid) => join(teamDir(config), "sessions", `${safe(sid)}.release.json`);
+const endedFile = (config) => join(teamDir(config), "ended.json");
+/** The sessions of this computer that ended in the last day: `{ <short id>: time }`. */
+const endedSessions = (config) => Object.fromEntries(Object.entries(readJsonFile(endedFile(config)) ?? {}).filter(([, at]) => typeof at === "number" && Date.now() - at < 24 * 3_600_000).slice(-200));
+
+/**
+ * Notes on this computer, before any request, that a session ended. Its leases are marked released in the Space after
+ * that, which takes a write each; until then, and when it fails, the person's next session is not stopped by their own.
+ */
+export function noteEnded(config, sid) {
+  writeAtomic(endedFile(config), { ...endedSessions(config), [shortSession(sid)]: Date.now() });
+}
+
+/** A session that goes on (`--resume`) is not ended any more. */
+export function noteStarted(config, sid) {
+  const { [shortSession(sid)]: ended, ...others } = endedSessions(config);
+  if (ended !== undefined) writeAtomic(endedFile(config), others);
+}
+
 /** After SessionEnd the session's local files are not needed: the handoff is in the Space. */
 export function forgetSession(config, sid) {
   for (const file of [stateFile(config, sid), handoffFile(config, sid)]) {
@@ -1156,9 +1175,11 @@ const leaseActive = (l) => !l.released && Date.parse(l.expires) > Date.now();
 const recentlyEdited = (config, l) => Boolean(l.last_edit_at) && minutesAgo(l.last_edit_at) <= config.team.recentMinutes;
 /**
  * The lease of an earlier session of this same instance in this same checkout that ended: a predecessor, not a rival.
- * One that ran out counts too: a session that was killed, or ended on a slow connection, never marked it released.
+ * One that ran out counts too: a session that was killed, or ended on a slow connection, never marked it released. So
+ * does one this computer knows to have ended, while its leases are still being released.
  */
-const predecessor = (config, g, l) => !leaseActive(l) && l.instance === config.team.instance && l.checkout === g.checkout;
+const endedHere = (config, l) => l.instance === config.team.instance && endedSessions(config)[l.session] !== undefined;
+const predecessor = (config, g, l) => (!leaseActive(l) || endedHere(config, l)) && l.instance === config.team.instance && l.checkout === g.checkout;
 /**
  * Another session's lease that should stop an edit: active, or edited lately and not merged yet. A predecessor's lease
  * stops only a command that would discard its uncommitted change (`withPredecessor`): continuing its work is expected,
@@ -1237,7 +1258,7 @@ async function checkLease(config, sid, g, rel, state, counters, { checkOnly = fa
     // through by the user: leave its lease alone).
     const ownNode = folder.nodes.find((n) => n.path === own);
     const ownRead = folder.read.find((r) => r.node.path === own);
-    if (ownRead?.lease && ownRead.lease.session !== me && leaseActive(ownRead.lease)) return undefined;
+    if (ownRead?.lease && ownRead.lease.session !== me && leaseActive(ownRead.lease) && !endedHere(config, ownRead.lease)) return undefined;
     if (state.refused[own] !== undefined) return undefined;
     // Still mine with time left: the check above was all this edit needed.
     if (held && ownRead?.lease?.session === me && leaseLeft(ownRead.lease.expires) > LEASE_RENEW_MS) {
@@ -1448,16 +1469,38 @@ export async function overlapReport(config, sid) {
   return `Mirabase: also being edited by someone else: ${shown}${fresh.length > 3 ? ` and ${fresh.length - 3} more` : ""}. Compare before you commit.`;
 }
 
-/** SessionEnd: marks the session's leases released (not deleted, so "edited a moment ago" is still seen). */
-export async function releaseLeases(config, sid) {
-  const g = gitInfo(config.team.root);
+/** SessionEnd: sets aside the leases to release and forgets the session. Returns whether there are any. */
+export function setReleaseAside(config, sid) {
   const state = loadState(config, sid);
-  // Together, and without reading first: SessionEnd has 2.5 seconds, and one after the other a session with a dozen
-  // files left the last ones "being edited". `If-Match` leaves a lease alone that is no longer this session's.
-  await Promise.all(Object.entries(state.leases).filter(([, held]) => held.etag).map(([path, held]) =>
-    putLease(config, path, leaseBody(config, sid, g, held.rel, { since: held.since ?? nowIso(), last_edit_at: state.touched[held.rel]?.at ?? nowIso(), released: true, expires: nowIso() }), { "If-Match": held.etag })));
-  state.leases = {};
-  saveState(config, sid, state);
+  const held = Object.entries(state.leases).filter(([, lease]) => lease.etag)
+    .map(([path, lease]) => ({ path, rel: lease.rel, etag: lease.etag, since: lease.since, at: state.touched[lease.rel]?.at }));
+  if (held.length > 0) writeAtomic(releaseFile(config, sid), held);
+  forgetSession(config, sid);
+  return held.length > 0;
+}
+
+/**
+ * Marks the leases set aside released (not deleted, so "edited a moment ago" is still seen). In a process of its own:
+ * the engine writes one file after the other, and a session with a dozen files does not fit into SessionEnd's 2.5
+ * seconds; the last ones stayed "being edited". `If-Match` leaves a lease alone that is no longer this session's. A
+ * busy Space is asked again.
+ */
+export async function releaseLeases(config, sid) {
+  const held = readJsonFile(releaseFile(config, sid));
+  if (!Array.isArray(held)) return;
+  const g = gitInfo(config.team.root);
+  const next = async () => {
+    for (let lease = held.shift(); lease !== undefined; lease = held.shift()) {
+      const { path, rel, etag, since, at } = lease;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const result = await putLease(config, path, leaseBody(config, sid, g, rel, { since: since ?? nowIso(), last_edit_at: at ?? nowIso(), released: true, expires: nowIso() }), { "If-Match": etag });
+        if (result.status !== 409 && result.status !== 429 && result.status < 500) break;
+        await new Promise((done) => setTimeout(done, 300 * 2 ** attempt));
+      }
+    }
+  };
+  await Promise.all([next(), next(), next()]);
+  unlinkSync(releaseFile(config, sid));
 }
 
 // ---------- session start ----------

@@ -331,6 +331,36 @@ test("a question that changed no file leaves no note for the others; a session t
   assert.equal(notes(), before + 1);
 });
 
+test("a session with many files on a slow server ends at once; its files are free soon after, and at once for the same person", async () => {
+  const [amy, bo] = ["amy", "bo"].map((name) => ({ home: join(work, name), dir: join(work, name, "code", "web") }));
+  const old = { session_id: "MANYold1" };
+  const names = Array.from({ length: 9 }, (_, i) => `many-${i}.js`);
+  for (const name of names) {
+    await hook(amy, "pre-tool", edit(amy, name, old));
+    await hook(amy, "post-tool", { ...edit(amy, name, old), hook_event_name: "PostToolUse" });
+  }
+  const g = gitInfo(amy.dir);
+  const instance = JSON.parse(readFileSync(join(amy.dir, ".mirabase", "agent.json"), "utf8")).instance;
+  const lease = (name) => JSON.parse(fake.read(DESIGN, leaseFile(leaseScope(g.branch, g.checkout), name, instance)).text);
+  const active = lease(names[0]);
+  assert.equal(active.released, false);
+  try {
+    fake.server.pause = 1_000;
+    // As Claude Code runs it: what is left goes on in a process of its own.
+    await hook(amy, "session-end", old, { MIRABASE_HOOK_FOREGROUND: "0" });
+    assert.ok(names.some((name) => !lease(name).released), "the hook did not wait for all of them");
+    for (let i = 0; i < 100 && names.some((name) => !lease(name).released); i += 1) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(names.filter((name) => !lease(name).released), []);
+  } finally {
+    fake.server.pause = undefined;
+  }
+  // A release that never arrived: the lease still looks active.
+  fake.put(DESIGN, leaseFile(leaseScope(g.branch, g.checkout), names[0], instance), JSON.stringify(active), "prn_amy");
+  assert.equal(answer(await hook(bo, "pre-tool", edit(bo, names[0]))).hookSpecificOutput?.permissionDecision, "deny", "a colleague is still told");
+  assert.equal((await hook(amy, "pre-tool", edit(amy, names[0], { session_id: "MANYnew2" }))).stdout, "");
+  assert.equal(lease(names[0]).session, "MANYnew2", "the new session holds it now");
+});
+
 test("the team's memory is in the session start, before the notes of others", async () => {
   const amy = { home: join(work, "amy"), dir: join(work, "amy", "code", "web") };
   fake.put(DESIGN, "/.mirabase/memory/MEMORY.md", "# Memory\n\n- (decision) The launch date is 21 January\n");
