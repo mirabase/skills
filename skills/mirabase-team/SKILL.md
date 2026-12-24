@@ -5,7 +5,7 @@ description: Work alongside other agents in one Mirabase Space. See who is chang
 
 # Several agents, one Space
 
-**Toolsets:** `core`, `history` (proposals).
+**Toolsets:** `core`, `history` (proposals), `ingest` (saving a refused team memory as a note).
 
 The project's checkouts share one Space. Each checkout runs as one person (`amy@3f2a.web`, set up with `join`) or as one instance of a role (`worker@feature-login`, set up with `assign`). The plugin's hooks do the routine part; this skill covers what you decide.
 

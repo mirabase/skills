@@ -5,7 +5,7 @@ description: Keep, correct, review and forget memories in Mirabase; read the use
 
 # Memories
 
-**Toolsets:** `core`, `memory`, `history` (deleting and restoring a written memory).
+**Toolsets:** `core`, `memory`, `history` (deleting and restoring a written memory), `ingest` (saving a refused team memory as a note).
 
 A memory is one self-contained statement that stays true beyond this conversation: “The team releases on Thursdays.” Documents and tables are files (`mirabase-files`); whole conversations are ingested and the service distills memories from them (`mirabase`).
 
