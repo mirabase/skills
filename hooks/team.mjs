@@ -1222,12 +1222,15 @@ const rival = (config, g, me, l, withPredecessor = false) =>
   l.session !== me && (withPredecessor || !predecessor(config, g, l)) && (leaseActive(l) || recentlyEdited(config, l));
 const sameScope = (g, l) => (l.branch !== "" && l.branch !== "HEAD" && l.branch === g.branch) || (l.checkout !== "" && l.checkout === g.checkout);
 
-/** How a lease is described to the agent: only the validated fields, the file named by the caller. */
+/**
+ * How a lease is described to the agent: only the validated fields, the file named by the caller. Times of the clock, not
+ * "5 minutes ago": the text stays the same while nothing changes, so a host's prompt cache can use it again.
+ */
 function describeLease(l, shownPath) {
-  const when = (iso) => (typeof iso === "string" ? iso.slice(11, 16) : "?");
+  const when = (iso) => new Date(iso).toISOString().slice(0, 16).replace("T", " ");
   return leaseActive(l)
     ? `${shownPath} is being edited by ${l.instance} (session ${l.session}, branch ${l.branch || "-"}, since ${when(l.since)} UTC)`
-    : `${shownPath} was edited ${Math.max(0, Math.round(minutesAgo(l.last_edit_at || l.since)))} minutes ago by ${l.instance} (session ${l.session}, branch ${l.branch || "-"}); the change may not be merged yet`;
+    : `${shownPath} was edited at ${when(l.last_edit_at || l.since)} UTC by ${l.instance} (session ${l.session}, branch ${l.branch || "-"}); the change may not be merged yet`;
 }
 
 /**
@@ -1586,26 +1589,28 @@ export const taskContextOn = (config) => {
 /** The handoff files under /handoffs, newest first. */
 const byModified = (a, b) => String(b.modified_at ?? b.updated_at ?? "").localeCompare(String(a.modified_at ?? a.updated_at ?? ""));
 
-/** Who this session is and which Space it uses. */
-export function identityLine(config, sid, g = gitInfo(config.team.root)) {
+/** Which session this is: the last line of session start, because it is the one that differs between two sessions. */
+export const sessionLine = (config, sid, g = gitInfo(config.team.root)) => `Mirabase team: this is session ${shortSession(sid)}, branch ${g.branch || "-"}.`;
+
+/** Who this session is and which Space it uses: the same for every session of a checkout. */
+export function identityLine(config) {
   const team = config.team;
   const role = team.person === undefined ? ` (role ${team.role})` : "";
   const handoff = !team.handoffs ? "" : team.person === undefined
     ? ` The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.`
     : ` The plugin notes the files you edited in /handoffs/${team.instance}/ when you stop.`;
-  return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}, session ${shortSession(sid)}, branch ${g.branch || "-"}.${handoff}`;
+  return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}.${handoff}`;
 }
 
 /**
  * The team part of session start: the identity line and the blocks read from the Space. `who` is the promise of the
- * whoami answer the connection check already asked for. Returns `{ identity, blocks }`.
+ * whoami answer the connection check already asked for. Returns `{ blocks }`, the most important first.
  */
 export async function teamStart(config, sid, whoPromise) {
   const t0 = Date.now();
   const team = config.team;
   const me = shortSession(sid);
   const g = gitInfo(team.root);
-  const identity = identityLine(config, sid, g);
   const codex = team.host === "codex";
   const [tree, leaseTree, proposals, memory, who, g2] = await Promise.all([
     listTree(config, "/handoffs", { recursive: true }),
@@ -1671,29 +1676,44 @@ export async function teamStart(config, sid, whoPromise) {
     .map((p) => `- ${spaceText(String(p.path ?? p.entry_id ?? "?")).slice(0, 200)} (proposal ${spaceText(String(p.id ?? "?")).slice(0, 40)})`);
   const remembered = memory.ok ? clip(spaceText(String(memory.text ?? "")).trim(), TEAM_MEMORY_CHARS) : "";
 
+  // In the order of importance, which decides what gets in. `at` is where the block stands: what changes least comes
+  // first (0; without a number 1), so two session starts share as much of their beginning as they can.
   const blocks = [
-    ...(leaseLines.length ? [`## Files other sessions on your checkout or branch are editing or just edited\n\n${leaseLines.join("\n")}\nTell the user before you change these files.`] : []),
+    ...(leaseLines.length ? [{ at: 2, text: `## Files other sessions on your checkout or branch are editing or just edited\n\n${leaseLines.join("\n")}\nTell the user before you change these files.` }] : []),
     ...(mineText ? [`## Your last handoff (${spaceText(mine.path)})\n\n${mineText}`] : []),
-    ...(remembered ? [`## What Mirabase remembers\n\n${MEMORY_MAY_BE_PARTIAL}\n\n${remembered}`] : []),
+    ...(remembered ? [{ at: 0, cut: true, text: `## What Mirabase remembers\n\n${MEMORY_MAY_BE_PARTIAL}\n\n${remembered}` }] : []),
     ...(othersText.length ? [`## Other agents' recent handoffs\n\n${othersText.map((o) => (o.text ? `### ${spaceText(o.path)}\n${o.text}` : `- ${spaceText(o.path)} (read it with mira.files.read)`)).join("\n\n")}`] : []),
     ...(changes.length ? [`## Changed by others in the last 3 days\n\n${changes.join("\n")}`] : []),
     ...(elsewhere.length ? [`## Being edited on other branches or worktrees (for reference; merging handles these)\n\n${elsewhere.join("\n")}`] : []),
     ...(props.length ? [`## Open proposals\n\n${props.join("\n")}`] : []),
-    ...(pack.text ? [`## Related context (Context Compiler, ${pack.tokens ?? "?"} tokens)\n\n${pack.text}`] : []),
+    ...(pack.text ? [`## Related context (Context Compiler)\n\n${pack.text}`] : []),
   ];
-  return { identity, blocks, ms: Date.now() - t0, leaseWarnings: leaseLines.length, handoffs: (mine ? 1 : 0) + others.length, features, unreachable: Boolean(config.down) };
+  return { blocks, ms: Date.now() - t0, leaseWarnings: leaseLines.length, handoffs: (mine ? 1 : 0) + others.length, features, unreachable: Boolean(config.down) };
 }
 
-/** Joins blocks up to the host's limit. A block that does not fit is left out and said so; shorter ones after it still go in. */
+const CUT_MARK = "\n[truncated: mira.memory.list has every memory]";
+const CUT_MIN = 500;
+
+/**
+ * Joins blocks up to the host's limit. They are given in the order of importance: one that does not fit is left out and
+ * said so, shorter ones after it still go in, and one with `cut` is shortened when at least 500 characters of it fit.
+ * They stand in the order of `at`, a text without it at 1.
+ */
 export function fitBlocks(blocks, limit) {
   const more = "[More did not fit in the session-start limit: read it with mira.files.read or mira.context.]";
-  let body = "";
+  let room = limit - more.length - 2;
   let left = false;
+  const taken = [];
   for (const block of blocks) {
-    if (body.length + block.length + 2 > limit - more.length - 2) left = true;
-    else body += (body ? "\n\n" : "") + block;
+    const { text, at = 1, cut = false } = typeof block === "string" ? { text: block } : block;
+    const shown = text.length + 2 <= room ? text : cut && room - 2 >= CUT_MIN ? `${text.slice(0, room - 2 - CUT_MARK.length)}${CUT_MARK}` : undefined;
+    if (shown === undefined) left = true;
+    else {
+      taken.push({ at, shown });
+      room -= shown.length + 2;
+    }
   }
-  return left ? `${body}${body ? "\n\n" : ""}${more}` : body;
+  return [...taken.sort((a, b) => a.at - b.at).map((t) => t.shown), ...(left ? [more] : [])].join("\n\n");
 }
 
 // ---------- joining a checkout to a team ----------

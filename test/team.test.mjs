@@ -768,7 +768,7 @@ test("S17 shell commands that would overwrite or discard a file are checked", as
   const discard = await hook("pre-tool", bash(Q, "rm pred-notes.md"));
   await t.test("discarding a predecessor's uncommitted file is stopped, naming that session", () => {
     assert.equal(hso(discard).permissionDecision, "deny");
-    assert.match(hso(discard).permissionDecisionReason, /pred-notes\.md was edited \d+ minutes ago by worker@demo-repo \(session sessPPPP[^)]*\)[^\n]*\(this command would discard or overwrite those changes\)/u);
+    assert.match(hso(discard).permissionDecisionReason, /pred-notes\.md was edited at \d{4}-\d\d-\d\d \d\d:\d\d UTC by worker@demo-repo \(session sessPPPP[^)]*\)[^\n]*\(this command would discard or overwrite those changes\)/u);
   });
   const both = await hook("pre-tool", bash(session(repo, "sessQ1Q1-2222"), "git checkout -- pred-notes.md && echo more >> pred-notes.md"));
   await t.test("a command that discards and then writes the same file is stopped too", () => assert.equal(hso(both).permissionDecision, "deny"));
