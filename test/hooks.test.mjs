@@ -12,7 +12,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { redactSecrets } from "../hooks/experience.mjs";
-import { LOOK_RULE, SAVE_RULE } from "../hooks/spaces.mjs";
+import { LOOK_RULE, NAME_RULE, SAVE_RULE } from "../hooks/spaces.mjs";
 import { addressProblem, connectionNote, pendingMessages, settings, spaceText, transcriptMessages, withoutHarnessBlocks } from "../hooks/mirabase.mjs";
 
 const HOOK = fileURLToPath(new URL("../hooks/mirabase.mjs", import.meta.url));
@@ -22,7 +22,7 @@ const KEY = "mb_live_test_key_that_must_not_leak";
 const SAVED_BY_PLUGIN = "Mirabase plugin: this conversation is saved to \"Notes\" (only you can read it) when it is compacted or ends. Do not send it with mira.conversation.ingest.";
 
 /** The rule on when to look something up and when to save it, for a Space nobody else is in. */
-const LOOK = `Mirabase: ${LOOK_RULE}`;
+const LOOK = `Mirabase: ${NAME_RULE} ${LOOK_RULE}`;
 const RULE = `${LOOK} ${SAVE_RULE} Use mira.memory.remember.`;
 
 let server;

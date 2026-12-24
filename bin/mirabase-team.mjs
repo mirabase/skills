@@ -37,7 +37,7 @@ import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
   AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, hookShimFile,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
-  spaceFolder, suggestedSpace, teamHome, teamRecordFile, trustedAgent,
+  spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, trustedAgent,
 } from "../hooks/team.mjs";
 import { declineSuggestion, findSpacesTyped, readersOf } from "../hooks/routing.mjs";
 import { captureLine, findSpace, nameOf, placeOf } from "../hooks/spaces.mjs";
@@ -608,7 +608,7 @@ async function status(opts) {
   }
   const a = { ...found.agent, ...found.record };
   say(`checkout: ${found.root}`);
-  say(`instance: ${a.instance} (role ${a.role}) in Space ${a.space} at ${a.api_url}`);
+  say(`instance: ${a.instance} (role ${a.role}) in Space ${spaceLabel(a.space, a.space_name)} at ${a.api_url}`);
   say(`hooks: ${a.hooks ?? "settings"}${a.settings_file ? ` (.claude/${a.settings_file})` : ""}; MCP: ${a.mcp ?? "helper"}${a.codex ? "; Codex files written" : ""}`);
   const file = a.key_file ?? roleKeyFile(a.space, a.role);
   const problem = keyFileProblem(file);

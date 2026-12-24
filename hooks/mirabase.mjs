@@ -747,7 +747,7 @@ function teamKeyNote(config) {
   if (t.person !== undefined) {
     return `Mirabase plugin: automatic memory is off in this folder: ${t.keyProblem ?? "no key is configured"}, so nothing was read from Mirabase and nothing is saved. Fix: /mirabase:team-join --key-file <your key file>. Mention this only if the user asks about Mirabase.`;
   }
-  return `Mirabase team: you are ${t.instance} (role ${t.role}) in Space ${spaceText(t.space)}, but ${t.keyProblem ?? "no key is configured"}, so nothing was read from Mirabase and nothing is saved. Fix: ask the person who set up the team to run \`mirabase-team rotate --role ${t.role}\` or \`mirabase-team assign\` again. Mention this only if the user asks about Mirabase.`;
+  return `Mirabase team: you are ${t.instance} (role ${t.role}) in Space ${team.spaceLabel(t.space, t.spaceName)}, but ${t.keyProblem ?? "no key is configured"}, so nothing was read from Mirabase and nothing is saved. Fix: ask the person who set up the team to run \`mirabase-team rotate --role ${t.role}\` or \`mirabase-team assign\` again. Mention this only if the user asks about Mirabase.`;
 }
 
 /**
@@ -776,7 +776,7 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   const kept = team.loadState(config, sid);
   if (kept.alone !== alone || kept.private !== onlyMe) team.saveState(config, sid, { ...kept, alone, aloneAt: Date.now(), private: onlyMe });
   const last = team.sessionLine(config, sessionId);
-  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), team.identityLine(config), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
+  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), team.identityLine(config, place.current?.name), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   if (start !== undefined) {
     team.metric(config, { event: "session-start", host: config.team.host, session: team.shortSession(sessionId), instance: config.team.instance, ms: start.ms, handoffs: start.handoffs, lease_warnings: start.leaseWarnings, g1: start.features.g1, g2: start.features.g2 });
   }

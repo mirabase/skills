@@ -256,7 +256,7 @@ test("a refused lease is said once, and does not stop the edit; a read-only key 
   assert.match(limited.stdout, /You write only in \/docs\/\. You are warned about other people's edits, but they are not told which files you edit/u);
   assert.doesNotMatch(limited.stdout, /Members can see your name here, the files you edit/u);
   const first = answer(await hook(ned, "pre-tool", edit(ned, "new.js")));
-  assert.match(first.systemMessage, /others will not see that you are editing this file/u);
+  assert.match(first.systemMessage, /others will not see that you are editing this file, because "Design" refused the note about it/u);
   assert.equal(first.hookSpecificOutput, undefined);
   assert.equal((await hook(ned, "pre-tool", edit(ned, "README.md"))).stdout, "");
   const rae = computer("rae");
@@ -415,7 +415,9 @@ test("the command and the hooks run from a linked folder and from one with a spa
   for (const part of ["bin", "hooks"]) cpSync(join(ROOT, part), join(odd, part), { recursive: true });
   symlinkSync(ROOT, join(work, "linked"));
   for (const root of [odd, join(work, "linked")]) {
-    assert.match((await runNode(amy, [join(root, "bin", "mirabase-team.mjs"), "status"])).stdout, /^checkout: /u, root);
+    const status = (await runNode(amy, [join(root, "bin", "mirabase-team.mjs"), "status"])).stdout;
+    assert.match(status, /^checkout: /u, root);
+    assert.match(status, /in Space "Design" \(col_design\) at /u, root);
     assert.match((await runNode(amy, [join(root, "hooks", "mirabase.mjs"), "session-start", "--via", "settings"], { input: { session_id: "sessLINK", cwd: amy.dir } })).stdout, /Mirabase team: you are amy@/u, root);
   }
 });

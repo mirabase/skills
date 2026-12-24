@@ -14,7 +14,7 @@ import { loadSurface } from "../evals/lib/mock-server.mjs";
 import { boundaryTargets, examplePhrases, loadSkills, parseSkill, routeMentions, skillText, toolMentions } from "../evals/lib/skills.mjs";
 import { staticFindings } from "../evals/run.mjs";
 import { PLACE_RULE, READ_RULE } from "../hooks/routing.mjs";
-import { SAVE_RULE } from "../hooks/spaces.mjs";
+import { NAME_RULE, SAVE_RULE } from "../hooks/spaces.mjs";
 
 const PLUGIN = fileURLToPath(new URL("../", import.meta.url));
 const read = (path) => readFileSync(join(PLUGIN, path), "utf8");
@@ -53,12 +53,17 @@ test("the rules on where to look and where to save are the same sentences everyw
   for (const file of ["codex/AGENTS.md", "skills/mirabase/SKILL.md", "skills/mirabase-team/SKILL.md"]) {
     assert.ok(read(file).includes(READ_RULE), `${file}: READ_RULE`);
     assert.ok(read(file).includes(PLACE_RULE), `${file}: PLACE_RULE`);
+    assert.ok(read(file).includes(NAME_RULE), `${file}: NAME_RULE`);
   }
   assert.ok(read("skills/mirabase-recall/SKILL.md").includes(READ_RULE));
   // The older rule hid every other Space from a search.
   for (const file of ["README.md", "codex/AGENTS.md", ...skills.map((skill) => `skills/${skill.dir}/SKILL.md`)]) {
     assert.doesNotMatch(read(file), /reads? and writes? there unless|in every call below|`space_id` \/ `space_ids` in every call/iu, file);
   }
+});
+
+test("the setup commands report in the user's language, with the Space's name", () => {
+  for (const file of ["team-assign", "team-init", "team-join", "team-status"]) assert.match(read(`commands/${file}.md`), /in (?:the user's|their) language/u, file);
 });
 
 test("each skill's frontmatter follows the Agent Skills format", () => {

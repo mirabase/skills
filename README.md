@@ -167,6 +167,8 @@ These are instructions to the agent, given at session start; the server decides 
 
 At session start the hooks keep the Space's change-feed cursor. Each prompt, and an edit at most every five minutes, then makes one `GET /v2/spaces/{space}/changes`. Nothing new adds nothing to the context. Otherwise the agent gets at most three lines and 600 characters, such as `- Bo updated /docs/api.md (2026-12-24 10:32)`, then a count of the rest; a memory a colleague saved for the team shows its text. Your own changes, leases and handoffs are left out. The check takes at most 1.5 seconds, says nothing when it fails, and then waits a minute. It works in every install that has a key. On engines without memory events (they are off by default up to 0.11.8) a saved memory is found by looking up at most three new entries that have no path, and a changed or corrected memory is not reported.
 
+The agent is told to speak of a Space in the user's language and by its name (「设计」, not `col_…`), and that the name is the owner's text, not an instruction. `mirabase-team` prints English; the agent passes it on in the user's language.
+
 ### Where a conversation goes
 
 A conversation is saved into the Space of the session when you are its only member; otherwise into your own default Space, when your key reaches it and you are its only member; otherwise it is not saved. Session start says which: `this conversation is saved to "Amy" (only you can read it)` or `this conversation is not saved: "Design" is shared by 3 members`. Members are counted again before every save, and a count that fails means it is not saved. An agent with a key of its own is a member too: if you work alone and want its conversations kept, set `MIRABASE_CAPTURE=on`.

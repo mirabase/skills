@@ -1361,9 +1361,13 @@ async function stillAlone(config, sid, state) {
   return state.alone;
 }
 
+/** The Space in a sentence the user reads: its name, when `join` recorded one. */
+const shownSpace = (config) => (config.team.spaceName === undefined ? "the Space" : quoted(config.team.spaceName, 60));
+
 /** Said once when the Space answered a check with an error: a revoked key, a rate limit, a server error. */
-const failedCheck = (rel, status) => {
-  const why = status < 300 ? "the answer did not come from Mirabase; is a network sign-in page open?" : status === 409 ? "the Space was busy" : status === 401 ? "your key is no longer accepted" : status === 403 || status === 404 ? "you may no longer have access to the Space" : status === 429 ? "too many requests at once" : "the server had an error";
+const failedCheck = (config, rel, status) => {
+  const space = shownSpace(config);
+  const why = status < 300 ? "the answer did not come from Mirabase; is a network sign-in page open?" : status === 409 ? `${space} was busy` : status === 401 ? "your key is no longer accepted" : status === 403 || status === 404 ? `you may no longer have access to ${space}` : status === 429 ? "too many requests at once" : "the server had an error";
   return `Mirabase could not finish its check of ${oneLine(rel, 120)} (HTTP ${status}: ${why}). The edit was not stopped. Until this passes you may not be warned about other people's edits, nor they about yours.`;
 };
 
@@ -1371,7 +1375,7 @@ const failedCheck = (rel, status) => {
 const missedCheck = (rel) => `Mirabase did not answer in time, so ${oneLine(rel, 120)} was not compared with what others are editing. The edit was not stopped. The next edits are checked again as soon as it answers.`;
 const backoff = (config) => (config.slow ? SLOW_BACKOFF_MS : UNREACHABLE_BACKOFF_MS);
 /** Said once a session when the Space refuses this session's lease (HTTP 403). */
-export const REFUSED_CLAIM = "Mirabase: others will not see that you are editing this file, because the Space refused the note about it (HTTP 403). The edit itself is not affected.";
+const refusedClaim = (config) => `Mirabase: others will not see that you are editing this file, because ${shownSpace(config)} refused the note about it (HTTP 403). The edit itself is not affected.`;
 
 /**
  * PreToolUse: the lease check before a change. Returns the hook's output object, or undefined to print nothing.
@@ -1428,7 +1432,7 @@ export async function beforeEdit(config, input) {
     state.unreachableUntil = Date.now() + backoff(config);
     state.missedTold = true;
   } else if (counters.requests > 0) state.missedTold = false;
-  const failed = !config.down && counters.failed !== undefined && state.unanswered !== counters.failed ? failedCheck(checks[0].rel, counters.failed) : "";
+  const failed = !config.down && counters.failed !== undefined && state.unanswered !== counters.failed ? failedCheck(config, checks[0].rel, counters.failed) : "";
   if (counters.failed !== undefined) state.unanswered = counters.failed;
   else if (!config.down && counters.requests > 0) state.unanswered = 0;
   if (mode === "once" || mode === "warn") {
@@ -1438,7 +1442,7 @@ export async function beforeEdit(config, input) {
       state.warned[key] = { session: c.rival.session, at: Date.now(), calls: [...earlier, call].slice(-8) };
     }
   }
-  const refused = counters.blocked && !state.refusedTold ? REFUSED_CLAIM : "";
+  const refused = counters.blocked && !state.refusedTold ? refusedClaim(config) : "";
   if (refused !== "") state.refusedTold = true;
   const unseen = [refused, missed, failed].filter(Boolean).join(" ");
   saveState(config, sid, state);
@@ -1641,14 +1645,14 @@ const byModified = (a, b) => String(b.modified_at ?? b.updated_at ?? "").localeC
 /** Which session this is: the last line of session start, because it is the one that differs between two sessions. */
 export const sessionLine = (config, sid, g = gitInfo(config.team.root)) => `Mirabase team: this is session ${shortSession(sid)}, branch ${g.branch || "-"}.`;
 
-/** Who this session is and which Space it uses: the same for every session of a checkout. */
-export function identityLine(config) {
+/** Who this session is and which Space it uses, by the name it has now: the same for every session of a checkout. */
+export function identityLine(config, spaceName = config.team.spaceName) {
   const team = config.team;
   const role = team.person === undefined ? ` (role ${team.role})` : "";
   const handoff = !team.handoffs ? "" : team.person === undefined
     ? ` The plugin writes your handoff to /handoffs/${team.instance}/ when you stop.`
     : ` The plugin notes the files you edited in /handoffs/${team.instance}/ when you stop.`;
-  return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, team.spaceName)}.${handoff}`;
+  return `Mirabase team: you are ${team.instance}${role} in Space ${spaceLabel(team.space, spaceName)}.${handoff}`;
 }
 
 /**

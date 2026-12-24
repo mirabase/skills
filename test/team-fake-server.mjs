@@ -150,7 +150,8 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
     if (req.method === "GET" && url.pathname === "/v2/spaces") {
       const data = [...new Set([...(key.allowed_space_ids ?? []), ...spaces.keys()])].filter(reaches).map(space)
         .map((s) => ({ id: s.id, name: s.name, ...(s.external_id ? { external_id: s.external_id } : {}), ...(s.description ? { description: s.description } : {}), is_default: s.default_of !== undefined, ...(key.write_root ? { write_root: key.write_root } : {}), access_role: s.default_of === key.principal_id ? "owner" : s.members.get(key.principal_id)?.role ?? "editor" }));
-      return send(res, 200, { data });
+      // `features.spaceFields: false`: a server that sends a Space's id and name only.
+      return send(res, 200, { data: features.spaceFields === false ? data.map(({ id: s, name }) => ({ id: s, name })) : data });
     }
     const membersRoute = /^\/v2\/spaces\/([^/]+)\/members$/u.exec(url.pathname);
     if (membersRoute && req.method === "GET") {
