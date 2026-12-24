@@ -112,6 +112,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
     const url = new URL(req.url, "http://fake");
     const entry = { method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), if_match: req.headers["if-match"], if_none_match: req.headers["if-none-match"], ua: req.headers["user-agent"] };
     if (server.pause) await new Promise((r) => setTimeout(r, server.pause));
+    if (server.pauseDelete && req.method === "DELETE") await new Promise((r) => setTimeout(r, server.pauseDelete));
     if (latencyMs) await new Promise((r) => setTimeout(r, latencyMs));
     const origEnd = res.end.bind(res);
     res.end = (...a) => {
@@ -332,6 +333,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
       }
       if (req.method === "DELETE") {
         if (!e) return fail(res, 404, "not_found", "file not found");
+        if (key.write_mode === "proposal" && e.owner !== key.principal_id) return fail(res, 403, "proposal_required", "this member writes in proposal mode", { field: "path" });
         sp.files.delete(path);
         record(sp, "delete", e, key.principal_id);
         return send(res, 200, { entry_id: e.id, deleted: true });

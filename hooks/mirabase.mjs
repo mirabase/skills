@@ -780,6 +780,7 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   if (start !== undefined) {
     team.metric(config, { event: "session-start", host: config.team.host, session: team.shortSession(sessionId), instance: config.team.instance, ms: start.ms, handoffs: start.handoffs, lease_warnings: start.leaseWarnings, g1: start.features.g1, g2: start.features.g2 });
   }
+  if (state.canWrite && start?.oldLeases.length > 0) config.oldLeases = start.oldLeases;
   const list = spaceListBlock(config, place, cwd);
   // Who is editing what comes in before everything else; the list of Spaces next.
   const found = start?.blocks ?? [];
@@ -871,6 +872,21 @@ async function teamClose(config, event, input, session) {
   return event === "stop" ? team.overlapReport(config, sid) : "";
 }
 
+/** After session start has answered: this computer's old released leases are removed, without the session waiting. */
+async function tidyLeases(config, session) {
+  if (config.oldLeases === undefined) return;
+  if (config.foreground) {
+    await team.removeOldLeases(config, config.oldLeases);
+    return;
+  }
+  spawn(process.execPath, [fileURLToPath(import.meta.url), "team-tidy"], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: { ...process.env, MIRABASE_HOOK_LEASES: JSON.stringify(config.oldLeases), MIRABASE_HOOK_CWD: session.cwd || process.cwd() },
+  }).unref();
+}
+
 /** Said once at session start when the checkout carries a team file this machine never assigned. */
 const UNTRUSTED_AGENT_NOTE = "Mirabase: this checkout has a .mirabase/agent.json that was not assigned on this machine (it may have come with the repository), so it was ignored and the session uses your own Mirabase settings. To join the team, run `/mirabase:team-assign --role <role>` here. Mention this only if the user asks about Mirabase.";
 
@@ -891,6 +907,12 @@ async function main(event, args, preset) {
     config = withTeam(config, process.env.MIRABASE_HOOK_CWD ?? "", host);
     config.deadline = Date.now() + team.HOOK_BUDGET_MS[event];
     if (config.team) await team.releaseLeases(config, process.env.MIRABASE_HOOK_SESSION ?? "");
+    return;
+  }
+  if (event === "team-tidy") {
+    config = withTeam(config, process.env.MIRABASE_HOOK_CWD ?? "", host);
+    config.deadline = Date.now() + team.HOOK_BUDGET_MS[event];
+    if (config.team) await team.removeOldLeases(config, JSON.parse(process.env.MIRABASE_HOOK_LEASES ?? "[]"));
     return;
   }
   if (event === "upload") {
@@ -941,6 +963,7 @@ async function main(event, args, preset) {
     const text = config.team ? await teamSessionStartText(config, session.cwd, session.sessionId) : await sessionStartText(config, session.cwd, session.sessionId);
     const suggested = config.team || found?.untrusted ? undefined : openSuggestion(where);
     answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested)].filter(Boolean).join("\n"));
+    await tidyLeases(config, session);
     return;
   }
   if (event === "user-prompt") {

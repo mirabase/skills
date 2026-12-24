@@ -39,7 +39,7 @@ export const DEFAULT_API_URL = "https://api.mirabase.io";
 /** Claude Code shows at most 10,000 characters of a hook's context; Codex's default limit is smaller (about 2,500 tokens). */
 export const START_LIMITS = { claude: 9_000, codex: 6_000 };
 /** How long each hook may spend on requests in total; the host kills the hook at its timeout (15 s and 10 s). */
-export const HOOK_BUDGET_MS = { "session-start": 10_000, "pre-tool": 3_000, "post-tool": 3_000, "user-prompt": 6_000, stop: 7_000, "pre-compact": 7_000, "session-end": 2_500, "team-release": 60_000 };
+export const HOOK_BUDGET_MS = { "session-start": 10_000, "pre-tool": 3_000, "post-tool": 3_000, "user-prompt": 6_000, stop: 7_000, "pre-compact": 7_000, "session-end": 2_500, "team-release": 60_000, "team-tidy": 30_000 };
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Shell tools: Claude Code's Bash, and the names Codex has used for its shell tool. */
 const SHELL_TOOL = /^(Bash|shell|local_shell|exec_command|unified_exec|container\.exec)$/u;
@@ -56,6 +56,9 @@ const UNREACHABLE_BACKOFF_MS = 60_000;
 /** The same after an answer that came too late: a busy engine is back sooner than one that is gone. */
 export const SLOW_BACKOFF_MS = 10_000;
 const LIST_PAGES = 10;
+/** Released leases older than this are removed by the computer that wrote them, this many per session start. */
+const OLD_LEASE_MS = 24 * 3_600_000;
+const OLD_LEASES_AT_ONCE = 5;
 const OWN_NOTE_CHARS = 1_500;
 const OTHER_NOTE_CHARS = 600;
 const TEAM_MEMORY_CHARS = 3_000;
@@ -406,6 +409,8 @@ function git(cwd, args) {
   }
 }
 
+const checkoutMark = (top) => createHash("sha256").update(`${hostname()}:${top}`).digest("hex").slice(0, 12);
+
 export function gitInfo(dir) {
   const top = git(dir, ["rev-parse", "--show-toplevel"]);
   if (!top) return { top: "", branch: "", head: "", checkout: "", worktree: basename(dir) };
@@ -414,7 +419,7 @@ export function gitInfo(dir) {
     branch: git(top, ["rev-parse", "--abbrev-ref", "HEAD"]),
     head: git(top, ["rev-parse", "--short", "HEAD"]),
     // The checkout's identity: a digest of the machine and the folder, so no local path is written to the Space.
-    checkout: createHash("sha256").update(`${hostname()}:${top}`).digest("hex").slice(0, 12),
+    checkout: checkoutMark(top),
     worktree: basename(top),
   };
 }
@@ -1539,6 +1544,50 @@ export async function releaseLeases(config, sid) {
   unlinkSync(releaseFile(config, sid));
 }
 
+/**
+ * The checkouts of this computer, as `<instance> <checkout>`, that write to this session's Space with this session's key,
+ * folders that are gone included: a worktree removed after its work leaves leases that no session of its own comes back for.
+ */
+function ownCheckouts(config) {
+  const { root, space, instance, keyFile } = config.team;
+  const all = Object.entries(readCheckouts()).filter(([, r]) => r?.space === space && r.key_file === keyFile).map(([top, r]) => `${r.instance} ${checkoutMark(top)}`);
+  return new Set([...all, `${instance} ${gitInfo(root).checkout}`]);
+}
+
+/** Of the listed leases, a few that this computer may have written and nobody changed for a day. Read before removal. */
+function oldLeases(config, nodes) {
+  const names = new Set([...ownCheckouts(config)].map((own) => `${own.split(" ")[0]}.json`));
+  const changed = (n) => n.modified_at ?? n.updated_at;
+  return nodes
+    .filter((n) => n.kind === "file" && typeof n.path === "string" && /^\/leases\/[0-9a-f]{24}\/[^/]+\.json$/u.test(n.path) && names.has(n.path.slice(n.path.lastIndexOf("/") + 1)))
+    .filter((n) => isTime(changed(n)) && Date.now() - Date.parse(changed(n)) > OLD_LEASE_MS)
+    .sort((a, b) => Date.parse(changed(a)) - Date.parse(changed(b)))
+    .slice(0, OLD_LEASES_AT_ONCE)
+    .map((n) => n.path);
+}
+
+/**
+ * Removes the leases `teamStart` found, in a process of its own after session start answered. Each is read again: only
+ * one that is released, ran out more than a day ago and names an instance and a checkout of this computer goes, and
+ * `If-Match` leaves it alone when it was taken again meanwhile. A deleted file is in the Space's trash. The first
+ * refusal ends it; the next session start tries again.
+ */
+export async function removeOldLeases(config, paths) {
+  const own = ownCheckouts(config);
+  let removed = 0;
+  for (const path of paths.slice(0, OLD_LEASES_AT_ONCE)) {
+    if (typeof path !== "string" || !path.startsWith("/leases/")) continue;
+    const { status, etag, lease } = await readLease(config, path);
+    if (status === 404) continue;
+    if (status !== 200) break;
+    if (!etag || !lease?.released || !own.has(`${lease.instance} ${lease.checkout}`) || lease.checkout === "" || Date.now() - Date.parse(lease.expires) <= OLD_LEASE_MS) continue;
+    const result = await request(config, "DELETE", fileUrl(config, path), { headers: { "If-Match": etag } });
+    if (result.ok) removed += 1;
+    else if (result.status !== 404 && result.status !== 412) break;
+  }
+  return removed;
+}
+
 // ---------- session start ----------
 
 async function readText(config, path, max) {
@@ -1604,7 +1653,8 @@ export function identityLine(config) {
 
 /**
  * The team part of session start: the identity line and the blocks read from the Space. `who` is the promise of the
- * whoami answer the connection check already asked for. Returns `{ blocks }`, the most important first.
+ * whoami answer the connection check already asked for. Returns `{ blocks }`, the most important first,
+ * and `oldLeases`, for removeOldLeases.
  */
 export async function teamStart(config, sid, whoPromise) {
   const t0 = Date.now();
@@ -1688,7 +1738,7 @@ export async function teamStart(config, sid, whoPromise) {
     ...(props.length ? [`## Open proposals\n\n${props.join("\n")}`] : []),
     ...(pack.text ? [`## Related context (Context Compiler)\n\n${pack.text}`] : []),
   ];
-  return { blocks, ms: Date.now() - t0, leaseWarnings: leaseLines.length, handoffs: (mine ? 1 : 0) + others.length, features, unreachable: Boolean(config.down) };
+  return { blocks, oldLeases: oldLeases(config, leaseTree.data), ms: Date.now() - t0, leaseWarnings: leaseLines.length, handoffs: (mine ? 1 : 0) + others.length, features, unreachable: Boolean(config.down) };
 }
 
 const CUT_MARK = "\n[truncated: mira.memory.list has every memory]";
