@@ -73,7 +73,7 @@ for (const [name, features] of Object.entries(servers)) {
       assert.match(start, /this conversation is not saved/u);
 
       const secret = "the salary of Tom is wrong";
-      await hook(amy, "prompt", { prompt: secret });
+      assert.doesNotMatch(await hook(amy, "user-prompt", { hook_event_name: "UserPromptSubmit", prompt: secret }), /not connected/u);
       assert.equal(await hook(amy, "pre-tool", edit(amy, "PreToolUse")), "");
       writeFileSync(join(amy.dir, "app.js"), "b\n");
       await hook(amy, "post-tool", edit(amy, "PostToolUse"));
