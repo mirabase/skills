@@ -316,7 +316,7 @@ export function spaceLabel(space, name) {
  * Somebody else's words as one quoted token in a sentence of the plugin: on one line, cut, and with no quotation mark or
  * invisible character of their own, so they cannot end the quote and go on as the plugin's words.
  */
-export const quoted = (text, max) => `"${oneLine(text, max).replace(/\p{Cf}+/gu, "").replace(/["“”„‟«»〝〞＂]/gu, "'")}"`;
+export const quoted = (text, max) => `"${oneLine(text, max).replace(/\p{Cf}+/gu, "").replace(/["“”„‟«»〝〞〟＂]/gu, "'")}"`;
 
 /** Text from the Space, or from a repository, on one line. */
 export function oneLine(text, max = 200) {
