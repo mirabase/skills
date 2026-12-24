@@ -771,7 +771,10 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   const sid = sessionId || "nosession";
   const alone = config.team.person !== undefined && place.readers === 1;
   team.noteStarted(config, sid);
-  if (team.loadState(config, sid).alone !== alone) team.saveState(config, sid, { ...team.loadState(config, sid), alone, aloneAt: Date.now() });
+  // Only where nobody else can read it may the handoff say what was asked and answered.
+  const onlyMe = place.readers === 1;
+  const kept = team.loadState(config, sid);
+  if (kept.alone !== alone || kept.private !== onlyMe) team.saveState(config, sid, { ...kept, alone, aloneAt: Date.now(), private: onlyMe });
   const identity = start?.identity ?? team.identityLine(config, sessionId);
   const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), identity, ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   if (start !== undefined) {

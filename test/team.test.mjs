@@ -292,12 +292,12 @@ test("S3 handoff", async (t) => {
     assert.equal(firstPut.query.session_id, "worker@demo-repo/sessAAAA");
   });
   const h1 = fake.read(SPACE, handoff);
-  await t.test("the handoff lists the files edited and the open items", () => {
+  await t.test("the handoff of a role names the files edited, and nothing that was said", () => {
     assert.match(h1.text, /README\.md \(edited 1 time\)/u);
-    assert.match(h1.text, /## Open items\nNext step: add the npx/u);
+    assert.doesNotMatch(h1.text, /## (Task|Open items|Last note)|npx|typecheck|install section/u);
   });
   await t.test("uncommitted changes list whole paths (the first status line keeps its first letter)", () => assert.match(h1.text, /## Uncommitted changes\n- README\.md\n/u));
-  await t.test("credentials in the handoff are masked", () => assert.ok(!h1.text.includes(fakeSecret) && h1.text.includes("[redacted-key]")));
+  await t.test("no credential in the handoff", () => assert.ok(!h1.text.includes(fakeSecret)));
   await hook("post-tool", { ...edit(A(), "README.md"), hook_event_name: "PostToolUse" });
   const s2 = await hook("stop", { ...A(), hook_event_name: "Stop", last_assistant_message: "The install section is done. Next step: typecheck." });
   const puts = fake.log.filter((l) => l.method === "PUT" && l.query.path === handoff);
@@ -309,6 +309,7 @@ test("S3 handoff", async (t) => {
   const pc = await hook("pre-compact", { ...A(), hook_event_name: "PreCompact", trigger: "auto" });
   await t.test("PreCompact writes a draft (state: draft) and prints nothing", () => assert.ok(pc.code === 0 && pc.stdout === "" && /state: draft/u.test(fake.read(SPACE, handoff).text)));
   fake.put(SPACE, handoff, "changed by another client", "prn_lead");
+  await hook("post-tool", { ...edit(A(), "README.md"), hook_event_name: "PostToolUse" });
   await hook("stop", { ...A(), hook_event_name: "Stop", last_assistant_message: "Wrapping up: typecheck passes." });
   const last = fake.log.filter((l) => l.method === "PUT" && l.query.path === handoff).slice(-2).map((l) => l.status);
   await t.test("a handoff changed by someone else: 412, read again, written with the new If-Match", () => assert.deepEqual(last, [412, 200]));
@@ -336,7 +337,8 @@ test("S4 taking over", async (t) => {
   const d0 = await hook("session-start", { ...D, hook_event_name: "SessionStart", source: "startup" });
   await t.test("D reads its instance's last handoff", () => {
     assert.match(ctx(d0), /## Your last handoff/u);
-    assert.match(ctx(d0), /Wrapping up: typecheck passes/u);
+    assert.match(ctx(d0), /## Files edited\n- README\.md \(edited 3 times\)/u);
+    assert.doesNotMatch(ctx(d0), /Wrapping up/u);
   });
   await t.test("D is not warned about its own predecessor's released lease (same instance, same checkout)", () => assert.doesNotMatch(ctx(d0), /README\.md (was|is being) edited by worker@demo-repo \(/u));
   await t.test("a lease on another branch is listed apart, for reference only", () => assert.match(ctx(d0), /## Being edited on other branches or worktrees[^\n]*\n\n- README\.md is being edited by worker@demo-repo-feature/u));
@@ -439,7 +441,7 @@ test("S10 folders longer than one page", async (t) => {
   const listed = fake.log.filter((l) => l.path.endsWith("/tree") && l.query.path === "/handoffs").length;
   const y0 = await hook("session-start", { ...session(repo, "sessYYYY-1313"), hook_event_name: "SessionStart", source: "startup" });
   const pages = fake.log.filter((l) => l.path.endsWith("/tree") && l.query.path === "/handoffs").length - listed;
-  await t.test("with more than 100 handoffs, the last one is still found (next_cursor)", () => assert.ok(/The paging handoff/u.test(ctx(y0)) && pages >= 2, `${pages} pages`));
+  await t.test("with more than 100 handoffs, the last one is still found (next_cursor)", () => assert.ok(/## Your last handoff \(\/handoffs\/worker@demo-repo\/[^)]+-sessZZZZ\.md\)/u.test(ctx(y0)) && pages >= 2, `${pages} pages`));
   await t.test("with more than 100 leases, a file being edited still shows", () => assert.match(ctx(y0), /docs\/paged\.md is being edited by worker@demo-repo \(session sessZZZZ/u));
 });
 
@@ -657,7 +659,9 @@ test("S15 init, rotate, revoke against an engine with G1 and G4", async (t) => {
     assert.ok(!Object.keys(fake.keys).some((k) => agent.includes(k)));
   });
   const L = session(dir, "sessLEAD-1");
+  await hook("post-tool", { ...edit(L, "README.md"), hook_event_name: "PostToolUse" });
   await hook("stop", { ...L, hook_event_name: "Stop", last_assistant_message: "First note." });
+  await hook("post-tool", { ...edit(L, "README.md"), hook_event_name: "PostToolUse" });
   await hook("stop", { ...L, hook_event_name: "Stop", last_assistant_message: "Second note." });
   const handoffPuts = fake.log.filter((l) => l.method === "PUT" && String(l.query.path).startsWith("/handoffs/lead@init-repo/")).map((l) => l.status);
   await t.test("with If-Match required, the handoff hooks still write (201, then 200 with If-Match)", () => assert.deepEqual(handoffPuts, [201, 200]));
@@ -855,6 +859,12 @@ test("S20 the handoff names the task; a Codex transcript is read", async (t) => 
     assert.deepEqual(m.map((x) => x.role), ["user", "assistant"]);
     assert.equal(m[0].content, "Fix the flaky parser test");
   });
+  // Alone in its Space, a role keeps what was said for its next session. The Space of the other tests is shared.
+  const members = fake.spaces.get(SPACE).members;
+  const others = [...members];
+  members.clear();
+  members.set("prn_worker", { role: "editor", write_mode: "direct" });
+  await codexHook("session-start", { ...T, hook_event_name: "SessionStart", source: "startup" });
   await codexHook("user-prompt", { ...T, hook_event_name: "UserPromptSubmit", prompt: "Fix the flaky parser test" });
   await codexHook("post-tool", { ...T, hook_event_name: "PostToolUse", tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Update File: docs/codex.md\n*** End Patch" } });
   await codexHook("stop", { ...T, hook_event_name: "Stop" });
@@ -873,6 +883,7 @@ test("S20 the handoff names the task; a Codex transcript is read", async (t) => 
     { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Stopped." }] } },
   ].map((r) => JSON.stringify({ timestamp: new Date().toISOString(), ...r })).join("\n");
   writeFileSync(P.transcript_path, `${planRollout}\n`);
+  await codexHook("session-start", { ...P, hook_event_name: "SessionStart", source: "startup" });
   await codexHook("user-prompt", { ...P, hook_event_name: "UserPromptSubmit", prompt: "Do steps 1 to 3 of the parser fix, stop after step 2" });
   await codexHook("stop", { ...P, hook_event_name: "Stop" });
   const planPath = [...fake.spaces.get(SPACE).files.keys()].find((p) => p.endsWith("-codexPLN.md"));
@@ -880,7 +891,17 @@ test("S20 the handoff names the task; a Codex transcript is read", async (t) => 
   await t.test("with only \"Stopped.\", the open items come from the last update_plan, before the quoted task", () => {
     assert.match(planText, /## Open items\n- \[ \] Step 3: rerun the parser tests\n\n## Task\n[^\n]+\n\n> Do steps 1 to 3/u);
   });
+  // Somebody joins while the session is open: the next note has nothing of the conversation any more.
+  members.set("prn_lead", { role: "editor", write_mode: "direct" });
+  await codexHook("post-tool", { ...P, hook_event_name: "PostToolUse", tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Update File: docs/plan.md\n*** End Patch" } });
   await codexHook("session-end", { ...P, hook_event_name: "SessionEnd" });
+  await t.test("when somebody joined since session start, only the files are named", () => {
+    const now = fake.read(SPACE, planPath).text;
+    assert.match(now, /## Files edited\n- docs\/plan\.md \(edited 1 time\)/u);
+    assert.doesNotMatch(now, /## (Task|Open items|Last note)|parser/u);
+  });
+  members.clear();
+  for (const [id, member] of others) members.set(id, member);
   const local = join(DATA, "team", "sessions", "codexTTT-20.handoff.json");
   await t.test("the local copy is private (0600 in a 0700 folder)", () => {
     assert.equal(statSync(local).mode & 0o777, 0o600);

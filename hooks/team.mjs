@@ -812,6 +812,8 @@ export function loadState(config, sid) {
     // `refused`: lease files the Space did not let this session write; `refusedTold`: the user was told once.
     refused: state.refused ?? {}, refusedTold: Boolean(state.refusedTold),
     // `alone`: nobody else is in this Space, so there is nobody to warn.
+    // `private`: at session start this key's principal was the only member, so a handoff may hold what was said.
+    private: state.private === true,
     alone: Boolean(state.alone), aloneAt: typeof state.aloneAt === "number" ? state.aloneAt : 0, overlaps: Array.isArray(state.overlaps) ? state.overlaps : [],
     overlapAt: typeof state.overlapAt === "number" ? state.overlapAt : 0,
     // `folders`: folders of another Space the agent was told about (routing.mjs).
@@ -1021,6 +1023,14 @@ export function handoffSection(text, name) {
   return lines.slice(at + 1, end < 0 ? undefined : end).join("\n").trim();
 }
 
+/** The question for the context pack from a handoff: its open items, else the files it names. */
+function workOf(note) {
+  const open = handoffSection(note, "Open items");
+  if (open !== undefined) return `Continue: ${open !== NO_OPEN_ITEMS && open !== PLAN_DONE ? open : note}`;
+  const files = [...(handoffSection(note, "Files edited") ?? "").matchAll(/^- (.+?) \(edited \d+ times?\)$/gmu)].map((m) => m[1]);
+  return files.length > 0 ? `Continue the work on ${files.join(", ")}` : undefined;
+}
+
 /** Line written as the open items when neither the last reply nor a plan named any. */
 export const NO_OPEN_ITEMS = "(the last reply listed no remaining steps; compare the Task with the Files edited to see what is left)";
 
@@ -1096,11 +1106,12 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
     const saved = loadHandoff(config, sid);
     // A person's session writes at most every ten minutes; what is newer goes with the compaction or the end.
     if (team.person !== undefined && !draft && !ended && saved.path !== undefined && Date.now() - (saved.writtenAt ?? 0) < HANDOFF_EVERY_MS) return { skipped: true, path: saved.path, status: 0, conflicts: 0 };
-    // What a person asked and was answered can be private, whichever folder it was said in: where others can read the
-    // Space, their note names the files they edited and nothing they said. Unknown readers count as others.
-    const filesOnly = team.person !== undefined && state.alone !== true;
+    // What was asked and answered can be private, whichever folder it was said in: where anybody else can read the Space,
+    // the note names the files edited and what is uncommitted, and nothing that was said, for a person and for a role.
+    // Asked again before each such write, because somebody may have joined since; unknown readers count as others.
+    const filesOnly = !(state.private && (await onlyReader(config)));
     const edited = Object.keys(state.touched).length > 0;
-    // A person's question that changed no file leaves no note for the others.
+    // A session that changed no file leaves no note for the others.
     if (filesOnly && saved.path === undefined && !edited && Object.keys(state.leases).length === 0) return { skipped: true, status: 0, conflicts: 0 };
     // A session that edited nothing and said nothing (it failed to start) leaves no handoff.
     if (saved.path === undefined && !edited && !String(saved.lastMessage ?? "").trim()) return { skipped: true, status: 0, conflicts: 0 };
@@ -1127,6 +1138,12 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
   } finally {
     unlock();
   }
+}
+
+/** Whether this key's principal is the only member of the Space now. No answer is no. */
+async function onlyReader(config) {
+  const members = await request(config, "GET", spacePath(config, "members?limit=2"), { timeoutMs: 1_500 });
+  return members.ok && Array.isArray(members.json?.data) && members.json.data.length === 1 && !members.json.next_cursor;
 }
 
 // ---------- leases ----------
@@ -1643,8 +1660,7 @@ export async function teamStart(config, sid, whoPromise) {
 
   let pack = { text: "" };
   if (taskContextOn(config)) {
-    const open = mineText ? handoffSection(mineText, "Open items") : undefined;
-    const task = mineText ? `Continue: ${open && open !== NO_OPEN_ITEMS && open !== PLAN_DONE ? open : mineText}` : `Continue the work on ${g.worktree}, branch ${g.branch || "main"}`;
+    const task = workOf(mineText) ?? `Continue the work on ${g.worktree}, branch ${g.branch || "main"}`;
     pack = await contextPack(config, task, codex ? 800 : 1_200, { skip: [mine?.path, ...others.map((n) => n.path)].filter(Boolean) });
     if (pack.packId) {
       const state = loadState(config, sid);
