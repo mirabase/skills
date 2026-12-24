@@ -5,7 +5,7 @@ description: Start here for Mirabase, the file space for agents. Decide whether 
 
 # Mirabase: start here
 
-**Toolsets:** `core`; `ingest` to store text or a web page, `answer` for cited answers, `knowledge` for the knowledge map (only on deployments with the knowledge layer).
+**Toolsets:** `core`; `ingest` to store text or a web page, `answer` for cited answers, `history` and `memory` to move an item to another Space, `knowledge` for the knowledge map (only on deployments with the knowledge layer).
 
 A Space holds files at paths (every version kept), branches, snapshots, a trash, per-agent permissions, and search, cited answers and memory over all of it. Use the `mira.*` tools of the `mirabase` MCP server, or the REST API at `https://api.mirabase.io/v2` with the same key.
 
