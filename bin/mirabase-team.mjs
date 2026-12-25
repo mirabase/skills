@@ -7,7 +7,7 @@
 //                        [--api-url <address>] [--hooks settings|plugin] [--no-codex]
 //   mirabase-team join   --no [--dir <folder>]     not the Space this repository suggests; not asked again here
 //   mirabase-team status [--dir <folder>]          where this folder looks first, where it saves, who can read that
-//   mirabase-team leave  [--dir <folder> | --all] [--delete-key]   takes the folder (or every folder on this computer)
+//   mirabase-team leave  [--dir <folder> | --all] [--delete-key [<key file>]]   takes the folder (or every folder on this computer)
 //                        out again; the Space and what is in it stay
 //
 // Several agents in roles, set up by an administrator:
@@ -30,7 +30,7 @@
 // exists to hand the key to the program that reads it and refuses to write to a terminal.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -38,9 +38,9 @@ import { fileURLToPath } from "node:url";
 
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
-  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile,
+  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, excludeFile, fallbackPersonName, findAgent, forgetCheckout, forgetMissing, hookShimFile, isJoined, joinedCheckout,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
-  readCheckouts, releaseCheckout, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam,
+  nearestRecord, readCheckouts, recordCheckout, releaseCheckout, removeLeftovers, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
 } from "../hooks/team.mjs";
 import { declineSuggestion, findSpacesTyped, readersOf } from "../hooks/routing.mjs";
 import { captureLine, findSpace, nameOf, placeOf } from "../hooks/spaces.mjs";
@@ -85,6 +85,14 @@ const fail = (message) => {
 const say = (message) => process.stdout.write(`${message}\n`);
 /** How this file is started, for the messages that name a command: the plugin puts nothing on PATH. */
 const SELF = `node "${fileURLToPath(import.meta.url)}"`;
+/** Runs `step`; what stops it is told as a sentence, without a stack trace. */
+const orFail = (step) => {
+  try {
+    return step();
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : "error");
+  }
+};
 const warn = (message) => process.stderr.write(`mirabase-team: ${message}\n`);
 
 function readJson(file) {
@@ -95,13 +103,10 @@ function readJson(file) {
   }
 }
 
-/** Writes a secret file: created with mode 600 under a temporary name, then renamed over the old one. */
+/** Writes a secret file, mode 600 from the start and in one step. */
 export function writeSecretFile(file, text) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, text, { mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, file);
+  writeWhole(file, text, 0o600);
 }
 
 function writeRecord(file, value) {
@@ -284,10 +289,13 @@ function readKeySettings(file) {
   return { key, apiUrl: value("MIRABASE_API_URL"), space: value("MIRABASE_SPACE") };
 }
 
+const keyFilesOf = (name) => [MEMBER_ROLE, ...Object.keys(ROLES)].map((role) => join(teamHome(), name, `${role}.env`));
+
 /** Every key file `init` and `join` made on this machine, of roles too. */
-function madeKeyFiles() {
-  return readdirIn(teamHome()).flatMap((name) => [MEMBER_ROLE, ...Object.keys(ROLES)].map((role) => join(teamHome(), name, `${role}.env`))).filter((file) => existsSync(file));
-}
+const madeKeyFiles = () => readdirIn(teamHome()).flatMap(keyFilesOf).filter((file) => existsSync(file));
+
+/** Deletes the copies of keys that a killed command left behind. */
+const removeOldKeyCopies = () => readdirIn(teamHome()).flatMap(keyFilesOf).forEach(removeLeftovers);
 
 /** The key files of people who joined on this machine before. */
 function storedKeyFiles() {
@@ -380,19 +388,27 @@ async function choosePerson(who, opts) {
   return { person: fallbackPersonName(who.principal.id), unnamed: true };
 }
 
-/** Remembers files as they are, so a join or a leave that fails half-way changes nothing. */
+/**
+ * Remembers files as they are, so a join or a leave that fails half-way changes nothing. What it returns puts them back,
+ * each one it can, and says how that went, as the end of a sentence.
+ */
 function snapshot(files) {
-  const before = files.map((file) => ({ file, text: existsSync(file) ? readFileSync(file) : undefined, mode: existsSync(file) ? statSync(file).mode & 0o777 : 0 }));
+  const before = files.map((file) => ({ file, text: existsSync(file) ? readFileSync(file) : undefined, mode: existsSync(file) ? statSync(file).mode & 0o777 : undefined }));
   const missing = new Set();
   for (const file of files) for (let dir = dirname(file); !existsSync(dir); dir = dirname(dir)) missing.add(dir);
   return () => {
+    const failed = [];
     for (const { file, text, mode } of before) {
-      if (text === undefined) {
-        if (existsSync(file)) unlinkSync(file);
-      } else if (!existsSync(file)) {
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, text, { mode });
-      } else if (!readFileSync(file).equals(text)) writeFileSync(file, text, { mode });
+      try {
+        if (text === undefined) {
+          if (existsSync(file)) unlinkSync(realpathSync(file));
+        } else if (!existsSync(file) || !readFileSync(file).equals(text)) {
+          mkdirSync(dirname(file), { recursive: true });
+          writeWhole(file, text, mode);
+        }
+      } catch {
+        failed.push(file);
+      }
     }
     for (const dir of [...missing].sort((a, b) => b.length - a.length)) {
       try {
@@ -401,6 +417,7 @@ function snapshot(files) {
         // Never made, or something else is in it.
       }
     }
+    return failed.length === 0 ? "so everything was put back" : `and these files could not be put back: ${failed.join(", ")}`;
   };
 }
 
@@ -419,6 +436,8 @@ async function joinTeam(opts) {
     return;
   }
 
+  orFail(checkoutsToChange);
+  removeOldKeyCopies();
   const files = typeof opts["key-file"] === "string" ? [resolve(opts["key-file"])] : storedKeyFiles();
   if (files.length === 0) fail("--key-file <your key file> is needed: the file with MIRABASE_API_KEY=… that you were given (chmod 600)");
   const found = [];
@@ -433,14 +452,14 @@ async function joinTeam(opts) {
   const codex = opts["no-codex"] !== true && codexInstalled();
   const local = [AGENT_FILE, ".mcp.json", join(".claude", "settings.local.json"), join(".codex", "config.toml"), join(".codex", "hooks.json")].map((rel) => join(dir, rel));
   const restore = snapshot([...local, excludeFile(dir), keyFile, personFile(), checkoutsFile(), hookShimFile()].filter(Boolean));
+  const earlierKey = joinedCheckout(dir)?.record?.key_file;
   let result;
   try {
     writeSecretFile(keyFile, `MIRABASE_API_KEY=${from.key}\nMIRABASE_API_URL=${from.apiUrl}\nMIRABASE_SPACE=${space.id}\n`);
     if (!unnamed) savePersonName(from.who.principal.id, person);
     result = assignCheckout({ dir, space: space.id, spaceName: spaceName(space), role: MEMBER_ROLE, person, apiUrl: from.apiUrl, keyFile, hooks: opts.hooks === "plugin" ? "plugin" : "settings", mcp: "helper", codex });
   } catch (error) {
-    restore();
-    fail(`could not write the settings, so everything was put back: ${error instanceof Error ? error.message : "error"}`);
+    fail(`could not write the settings, ${restore()}: ${error instanceof Error ? error.message : "error"}`);
   }
 
   const readers = members.rows?.length;
@@ -453,6 +472,7 @@ async function joinTeam(opts) {
   else if (folder !== undefined) say(`You write only in ${folder}. You are warned about other people's edits, but they are not told which files you edit, and no note is left when a session ends: tell them yourself.`);
   else if (readers !== 1) say("Members can see your name here, the files you edit, and, for a session that edited files, a note naming those files. MIRABASE_HANDOFF=off leaves the note out. What you ask and what is answered is not shared.");
   say(`Start a new session here. Accept the one-time prompt from Claude Code to use this folder's \`mirabase\` server.${codex ? ` Codex: start it with \`${SELF} run -- codex\`, and accept its hooks when it asks.` : ""}`);
+  if (earlierKey !== undefined && madeKeyFiles().includes(earlierKey) && !keysInUse().has(earlierKey)) sayUnusedKey(earlierKey);
   if (unnamed) warn(`your name does not fit in letters and digits, so you are shown as ${person}. Run this again with --name <short name> to change it.`);
   if (Array.isArray(from.who.principal.roles) && from.who.principal.roles.includes("tenant_admin") && !Array.isArray(from.who.key?.allowed_space_ids)) warn("this key can do everything in the account. Ask for one limited to your Spaces.");
   for (const w of result.warnings) warn(w);
@@ -461,51 +481,83 @@ async function joinTeam(opts) {
 // ---------- leave ----------
 
 /** One folder out: its files are put back when a write fails. */
-function leaveFolder(top) {
-  const restore = snapshot([...setupFiles(top), excludeFile(top), checkoutsFile()].filter(Boolean));
+function leaveFolder(found) {
+  const restore = snapshot([...setupFiles(found.root), excludeFile(found.root), checkoutsFile()].filter(Boolean));
   try {
-    return unassignCheckout(top);
+    return unassignCheckout(found);
   } catch (error) {
-    restore();
-    return fail(`could not change the settings of ${top}, so everything was put back: ${error instanceof Error ? error.message : "error"}`);
+    return fail(`could not change the settings of ${found.root}, ${restore()}: ${error instanceof Error ? error.message : "error"}`);
   }
 }
 
 /**
  * Takes this folder out of its team, or with `--all` every folder this computer joined: the entries `join` and `assign`
- * wrote. The Space, its files and the key itself (on the server) stay. `--delete-key` also removes the key files this
- * tool made that no folder uses any more: also when the folder left before, and with `--all` those of every role.
+ * wrote. The Space, its files and the key itself (on the server) stay. `--delete-key` also deletes this folder's key
+ * file when this tool made it and no folder uses it any more, also when the folder left before; with `--all` those of
+ * every role. `--delete-key <file>` deletes that one key file and nothing else.
  */
 async function leave(opts) {
-  const all = Object.entries(readCheckouts()).filter(([, r]) => r !== null && typeof r === "object");
+  const all = Object.entries(orFail(checkoutsToChange)).filter(([, r]) => isJoined(r));
+  removeOldKeyCopies();
+  if (typeof opts["delete-key"] === "string") {
+    deleteNamedKey(resolve(opts["delete-key"]));
+    return;
+  }
+  const deleting = opts["delete-key"] === true;
   let folders;
-  if (opts.all === true) folders = all.filter(([, r]) => r.left !== true);
+  if (opts.all === true) folders = all.map(([at, record]) => ({ root: at, at, record, agent: findAgent(at)?.agent }));
   else {
     const dir = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
-    const found = trustedAgent(dir);
+    const found = joinedCheckout(dir);
     if (found?.untrusted) fail(`${found.file} was not made on this computer: it came with the repository and is already ignored. Nothing was changed`);
     if (found === undefined) {
-      const used = keysInUse();
-      const unused = opts["delete-key"] === true ? storedKeyFiles().filter((file) => !used.has(file)) : [];
-      say(`${dir} has not joined a Space.${unused.length === 0 ? " Nothing was changed." : ""}`);
-      for (const file of unused) deleteKey(file);
+      // The key this folder used, kept when it left.
+      const kept = nearestRecord(dir)?.[1].left_key;
+      const mine = deleting && storedKeyFiles().includes(kept) && !keysInUse().has(kept);
+      say(`${dir} has not joined a Space.${mine ? "" : " Nothing was changed."}`);
+      if (mine) deleteKey(kept);
+      if (deleting) {
+        sayUnusedKeys();
+        sayAway();
+      }
       return;
     }
-    folders = [[found.root, found.record]];
+    folders = [found];
   }
   const keys = new Set();
   const left = [];
-  for (const [top, record] of folders) {
+  const failed = [];
+  /** Folders that are not there but stay in the record: they do not use their key. */
+  const away = [];
+  let done = 0;
+  for (const found of folders) {
+    const { root: top, at, record } = found;
     if (typeof record.key_file === "string") keys.add(record.key_file);
     if (!existsSync(top)) {
-      forgetCheckout(top);
+      if (opts.all === true && record.replaced !== undefined) {
+        away.push(at);
+      } else {
+        forgetMissing(at);
+        say(`${top} is not there. Its entry was removed from ${checkoutsFile()}.`);
+      }
       continue;
     }
     const joined = teamSettings(top);
-    const { changed, others, restored } = leaveFolder(top);
+    let result;
+    try {
+      result = leaveFolder(found);
+    } catch (error) {
+      if (opts.all !== true || !(error instanceof Failure)) throw error;
+      warn(error.message);
+      failed.push(top);
+      continue;
+    }
+    done += 1;
+    const { changed, others, restored, notRestored } = result;
     if (joined !== undefined) left.push(withTeam(settings(), joined));
-    say(`Left ${record.space_name === undefined ? spaceLabel(record.space) : quoted(record.space_name, 60)} (${top}). Removed from ${changed.join(", ")}.`);
+    say(`Left ${record.space_name === undefined ? spaceLabel(record.space) : quoted(record.space_name, 60)} (${top}).${changed.length === 0 ? "" : ` Removed from ${changed.join(", ")}.`}`);
     if (restored.length > 0) say(`Restored your own \`mirabase\` server in ${restored.join(" and ")}.`);
+    for (const { rel, host } of notRestored) say(`${rel} now has another \`mirabase\` server, so your earlier one${host === undefined ? "" : ` (${host})`} was not restored.`);
     if (opts.all !== true && others.length > 0) say(`Still joined, worktrees of the same repository:\n${others.map((o) => `  ${o}`).join("\n")}`);
   }
   // Before the key goes: a session still open in the folder does not release what it was editing any more.
@@ -514,7 +566,7 @@ async function leave(opts) {
   if (waiting.length > 0) say(`Could not notify the Space that you stopped editing here. For up to ${Math.max(...waiting.map((c) => Math.max(c.team.leaseMinutes, c.team.recentMinutes)))} minutes, others may still be warned about files you edited.`);
   if (opts.all === true) {
     // Read again: leaving a worktree while its main folder is still joined records that it stays out.
-    for (const [top, record] of Object.entries(readCheckouts())) if (record?.left === true) forgetCheckout(top);
+    for (const [top, record] of Object.entries(readCheckouts())) if (!isJoined(record)) forgetCheckout(top);
     if (folders.length === 0) {
       if (existsSync(hookShimFile())) unlinkSync(hookShimFile());
       say("No folder on this computer has joined a Space.");
@@ -522,32 +574,55 @@ async function leave(opts) {
     // A key file can stay behind from a folder that left earlier, or from a role no folder took.
     for (const file of madeKeyFiles()) keys.add(file);
   }
-  const used = keysInUse();
+  const used = keysInUse(away);
   // Only files this tool wrote: a key file the user named with `assign --key-file` is theirs.
-  const mine = [...keys].filter((file) => dirname(dirname(file)) === teamHome() && existsSync(file));
-  for (const file of mine) {
+  const made = madeKeyFiles();
+  for (const file of [...keys].filter((key) => made.includes(key))) {
     if (used.has(file)) say(`Your key stays in ${file}: other folders use it.`);
-    else if (opts["delete-key"] === true) deleteKey(file);
-    else if (basename(file) === `${MEMBER_ROLE}.env`) say(`Kept your key in ${file}. Run \`leave --delete-key\` to delete it.`);
-    else say(`Kept the ${basename(file, ".env")} key in ${file} for \`assign\`.`);
+    else if (deleting) deleteKey(file);
+    else if (basename(file) === `${MEMBER_ROLE}.env`) {
+      say(`Kept your key in ${file}. Run \`leave ${opts.all === true ? "--all " : ""}--delete-key\` to delete it.`);
+      // Remembered for that command, which can come later.
+      const root = opts.all === true ? "" : folders[0].root;
+      if (existsSync(root)) recordCheckout(root, { ...readCheckouts()[realpathSync(root)], left_key: file });
+    } else say(`Kept the ${basename(file, ".env")} key in ${file} for \`assign\`.`);
   }
-  if (opts.all === true && opts["delete-key"] === true) {
+  sayUnusedKeys(keys);
+  if (opts.all === true || deleting) sayAway();
+  if (opts.all === true && deleting) {
     const records = readdirIn(teamHome()).map((name) => join(teamHome(), name, "team.json")).filter((file) => existsSync(file));
     for (const file of records) say(`Kept ${file}. It contains no keys; \`revoke\` reads it to know which keys to revoke.`);
   }
-  if (folders.length > 0) {
+  if (done > 0) {
     say("Everything in the Space stays there. Open sessions keep their mira.* tools until closed.");
     if (opts.all === true && existsSync(hookShimFile())) say(`Open sessions may still start ${hookShimFile()}. Delete it after they close.`);
   }
+  if (failed.length > 0) fail(`these folders have not left:\n${failed.map((top) => `  ${top}`).join("\n")}`);
 }
 
 /** How long `leave` tries to release what the folder was editing. */
 const RELEASE_MS = 5_000;
-const keysInUse = () => new Set(Object.values(readCheckouts()).map((r) => r?.key_file));
+/** The key files that joined folders use, without the folders in `away`. */
+const keysInUse = (away = []) => new Set(Object.entries(readCheckouts()).filter(([at, r]) => isJoined(r) && !away.includes(at)).map(([, r]) => r.key_file));
 const readdirIn = (dir) => (existsSync(dir) ? readdirSync(dir) : []);
 function deleteKey(file) {
   unlinkSync(file);
   say(`Deleted ${file}. The key still works until revoked.`);
+}
+const sayUnusedKey = (file) => say(`${file} also has a key of yours, and no folder uses it. To delete it, run \`leave --delete-key "${file}"\`.`);
+/** Names the people's keys no folder uses, except those in `named`. */
+function sayUnusedKeys(named = new Set()) {
+  const used = keysInUse();
+  for (const file of storedKeyFiles()) if (!used.has(file) && !named.has(file)) sayUnusedKey(file);
+}
+/** Names the folders that are not there and have a server of the user's own in this computer's record, with any key in it. */
+function sayAway() {
+  for (const [at, r] of Object.entries(readCheckouts())) if (isJoined(r) && r.replaced !== undefined && !existsSync(at)) say(`${at} is not there. Its entry stays in ${checkoutsFile()}, because your own \`mirabase\` server is kept in it. When the folder is back, run \`leave\` in it. If it is gone for good, run \`leave --dir "${at}"\`.`);
+}
+function deleteNamedKey(file) {
+  if (!madeKeyFiles().includes(file)) fail(`${file} is not a key file that \`join\` or \`init\` made. Nothing was changed`);
+  if (keysInUse().has(file)) fail(`folders on this computer still use ${file}. Nothing was changed`);
+  deleteKey(file);
 }
 
 // ---------- assign ----------
