@@ -4,7 +4,7 @@
 // folder, against the fake API. Nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { after, before, test } from "node:test";
@@ -668,8 +668,7 @@ test("a worktree that joins by itself leaves a server of the project's own alone
   assert.deepEqual([first.code, first.err], [0, ""]);
   assert.match(first.out, /you are .*tree in Space/u);
   assert.match(first.out, /\.mcp\.json[^\n]*own\.example/u);
-  // It writes no Codex files, so there is nothing to say about that one.
-  assert.doesNotMatch(first.out, /config\.toml/u);
+  assert.match(first.out, /config\.toml[^\n]*own\.example/u);
   assert.doesNotMatch((await pc.session(tree)).out, /own\.example/u);
   const same = () => {
     assert.deepEqual(json(tree, ".mcp.json"), OWN_MCP);
@@ -857,6 +856,120 @@ test("a worktree keeps the plugin's hooks after its main folder left, and they r
     assert.equal((await pc.session(tree)).out, "");
     assert.match((await pc.cli(tree, "status")).out, /^hooks: settings \(.*settings\.local\.json\);/mu);
   }
+});
+
+const SECTION = /^\[mcp_servers\.mirabase\]\nurl = "http:\/\/127\.0\.0\.1:\d+\/mcp"\nbearer_token_env_var = "MIRABASE_API_KEY"$/mu;
+const inCodex = (pc, cwd) => pc.start(cwd, [HOOK, "session-start", "--host", "codex", "--via", "settings"], { session_id: `s${(n += 1)}`, source: "startup", cwd });
+
+// Seen with codex-cli 0.166.0: a worktree has the servers of its own config.toml, and only the main folder's hooks, and
+// those only when there is a `.codex` folder in the worktree.
+test("a worktree that joins by itself has Codex's server too; leave names the worktrees where Codex has no hooks any more", async () => {
+  const pc = computer();
+  const a = pc.repo("a", { bare: true });
+  await pc.join(a, "col_design", "--hooks", "plugin");
+  const tree = worktree(pc, a);
+  const other = worktree(pc, a, "other");
+  await pc.session(tree);
+  assert.match(text(tree, ".codex", "config.toml"), SECTION);
+  assert.equal(git(tree, "status", "--short"), "");
+  // In Codex the first session says when the tools are there, and how; the next one does not.
+  mkdirSync(join(other, ".codex"));
+  const first = await inCodex(pc, other);
+  assert.match(first.out, /just joined[^\n]*next Codex session[^\n]*mirabase-team\.mjs\\" run -- codex/u);
+  assert.match(text(other, ".codex", "config.toml"), SECTION);
+  assert.doesNotMatch((await inCodex(pc, other)).out, /just joined/u);
+
+  rmSync(join(other, ".codex"), { recursive: true });
+  const left = (await pc.cli(a, "leave")).out;
+  assert.match(left, /Codex runs only the main folder's hooks/u);
+  assert.ok(left.split("Codex runs only")[1].includes(tree) && !left.split("Codex runs only")[1].includes(other), left);
+  assert.match(text(tree, ".codex", "config.toml"), SECTION);
+  const gone = (await pc.cli(tree, "leave")).out;
+  assert.doesNotMatch(gone, /did not write|main folder's hooks/u);
+  assert.ok(!existsSync(join(tree, ".codex")) && !existsSync(join(tree, ".mcp.json")));
+
+  // Without Codex in the main folder there is nothing for it in the worktree.
+  const b = pc.repo("b", { bare: true });
+  await pc.join(b, "col_design", "--no-codex");
+  const plain = worktree(pc, b, "plain");
+  await pc.session(plain);
+  assert.ok(!existsSync(join(plain, ".codex")));
+  assert.doesNotMatch((await pc.cli(b, "leave")).out, /Codex/u);
+});
+
+test("a worktree whose config.toml is the project's keeps it, and its first session says how Codex gets the tools", async () => {
+  for (const open of ["claude", "codex"]) {
+    const pc = computer();
+    const a = pc.repo("a", { track: true });
+    await pc.join(a, "col_design", "--hooks", "plugin");
+    const tree = worktree(pc, a);
+    const start = () => (open === "codex" ? inCodex(pc, tree) : pc.session(tree));
+    const first = (await start()).out;
+    assert.match(first, /config\.toml has no Mirabase server[^\n]*Codex has no `mira\.\*` tools here[^\n]*mirabase-team\.mjs\\?" join/u, open);
+    assert.doesNotMatch(first, /next Codex session/u);
+    assert.equal(text(tree, ".codex", "config.toml"), TOML);
+    assert.doesNotMatch((await start()).out, /has no Mirabase server/u);
+    // What it says helps.
+    assert.equal((await pc.cli(tree, "join")).code, 0);
+    assert.match(text(tree, ".codex", "config.toml"), SECTION);
+  }
+});
+
+test("join and assign in a worktree say when Codex runs no hooks there", async () => {
+  const pc = computer();
+  const a = pc.repo("a", { bare: true });
+  const tree = worktree(pc, a);
+  assert.match((await pc.join(tree)).err, /Codex runs only the main folder's hooks/u);
+  assert.match((await pc.tryAssign(tree, "--codex")).err, /Codex runs only the main folder's hooks/u);
+  assert.doesNotMatch((await pc.tryAssign(tree)).err, /Codex/u);
+  assert.doesNotMatch((await pc.join(a)).err, /Codex/u);
+  assert.doesNotMatch((await pc.join(tree)).err, /Codex/u);
+});
+
+// The desktop app starts a session in a worktree with the main folder as its project: Claude Code then reads settings and
+// .mcp.json there. The same holds in a session that entered a worktree.
+test("a session whose project is the main folder: hooks, join and session start go by that folder's files", async () => {
+  const pc = computer();
+  const a = pc.repo("a", { bare: true });
+  const tree = worktree(pc, a);
+  const desktop = { CLAUDE_PROJECT_DIR: a };
+  const refused = await pc.cli(tree, "join", "--project", a, "--key-file", join(pc.home, "me.env"), "--space", "col_design");
+  assert.equal(refused.code, 1);
+  assert.ok(refused.err.includes(`--dir "${a}"`) && refused.err.includes("Nothing was changed"), refused.err);
+  assert.ok(!existsSync(join(tree, ".mirabase")) && !existsSync(join(tree, ".mcp.json")) && !existsSync(join(pc.team, "checkouts.json")));
+  // What it says works, and then the worktree joins by itself and can be joined.
+  await pc.join(tree, "col_design", "--project", a, "--dir", a);
+  assert.ok(existsSync(join(a, ".mirabase", "agent.json")) && !existsSync(join(tree, ".mirabase")));
+  await pc.join(tree, "col_design", "--project", a);
+  // An older Claude Code leaves the placeholder empty; in a terminal the project is the worktree.
+  for (const project of ["", tree]) await pc.join(tree, "col_design", "--project", project);
+
+  // The worktree has hooks in its own settings, which are not read: the plugin's run, unless the main folder has them.
+  assert.equal((await pc.session(tree, desktop)).out, "");
+  await pc.cli(a, "leave");
+  const told = JSON.parse((await pc.session(tree, desktop)).out).hookSpecificOutput.additionalContext;
+  assert.match(told, /you are \S*tree/u);
+  assert.ok(told.includes(`team-join --dir "${a}"`), told);
+  const again = (await pc.session(tree, desktop)).out;
+  assert.match(again, /you are \S*tree/u);
+  assert.doesNotMatch(again, /team-join --dir/u);
+  // In a terminal the worktree's own hooks and tools are there.
+  assert.equal((await pc.session(tree)).out, "");
+});
+
+test("leave in a copied folder says what the folder is, and does not blame the repository", async () => {
+  const pc = computer();
+  const a = pc.repo("a");
+  await pc.join(a);
+  const copied = join(pc.home, "copied");
+  cpSync(a, copied, { recursive: true });
+  const refused = await pc.cli(copied, "leave");
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /was not created for this folder[^\n]*copy of a joined folder/u);
+  assert.doesNotMatch(refused.err, /repository/u);
+  assert.ok(existsSync(join(copied, ".mirabase", "agent.json")));
+  git(copied, "add", "-f", ".mirabase/agent.json");
+  assert.match((await pc.cli(copied, "leave")).err, /came with the repository/u);
 });
 
 // ---------- the plugin's own entries, in copies and from 0.11.8 ----------

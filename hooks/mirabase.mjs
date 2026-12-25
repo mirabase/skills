@@ -1108,8 +1108,10 @@ async function tidyLeases(config, session) {
 /** Said once at session start when the checkout carries a team file this machine never assigned. */
 const UNTRUSTED_AGENT_NOTE = "Mirabase: this checkout has a .mirabase/agent.json that was not assigned on this machine (it may have come with the repository), so it was ignored and the session uses your own Mirabase settings. To join the team, run `/mirabase:team-assign --role <role>` here. Mention this only if the user asks about Mirabase.";
 
-/** Said in the first session of a worktree that joined by itself: its `.mcp.json` was written after the tools were loaded. */
-const TOOLS_NEXT_TIME = "Mirabase: this worktree has just joined. If the mira.* tools are missing or fail, they work in the next session here; what is above was read without them. Mention this only if the user needs them.";
+/** Said in the first session of a worktree that joined by itself: the file with the server was written after the tools were loaded. */
+const toolsNextTime = (host) => (host === "codex"
+  ? `Mirabase: this worktree just joined. The \`mira.*\` tools load in the next Codex session here when started with \`${team.teamCommand()} run -- codex\`. Everything above was read without them. Mention this only if the user needs them.`
+  : "Mirabase: this worktree has just joined. If the mira.* tools are missing or fail, they work in the next session here; what is above was read without them. Mention this only if the user needs them.");
 
 async function main(event, args, preset) {
   const host = flag(args, "--host") === "codex" ? "codex" : "claude";
@@ -1187,7 +1189,7 @@ async function main(event, args, preset) {
     const text = config.team ? await teamSessionStartText(config, session.cwd, session.sessionId) : await sessionStartText(config, session.cwd, session.sessionId);
     followSaving(config, session, config.unsaved || !config.capture);
     const suggested = config.team || found?.untrusted ? undefined : openSuggestion(where);
-    answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime ? TOOLS_NEXT_TIME : "", config.team ? team.ownServerNote(where) : ""].filter(Boolean).join("\n"), config.shown);
+    answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime[host] ? toolsNextTime(host) : "", config.team ? team.ownServerNote(where) : "", config.team && host === "claude" ? team.mainFolderNote(where) : ""].filter(Boolean).join("\n"), config.shown);
     await tidyLeases(config, session);
     return;
   }

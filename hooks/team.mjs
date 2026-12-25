@@ -2277,6 +2277,27 @@ function sharedGit(root) {
     return undefined;
   }
 }
+
+/** The main folder of a linked worktree; undefined for any other folder. */
+export function mainFolder(root) {
+  const shared = sharedGit(root);
+  return shared === undefined || dirname(shared) === realOf(root) ? undefined : dirname(shared);
+}
+
+/**
+ * That folder when it, and not the worktree, is the project of a session. The desktop app starts worktree sessions so,
+ * and a session that enters a worktree stays so: Claude Code then reads settings and `.mcp.json` in the main folder only.
+ */
+function mainAsProject(root, project) {
+  const main = mainFolder(root);
+  return main !== undefined && project && realOf(project) === main ? main : undefined;
+}
+
+/** The main folder of such a session when its `.mcp.json` has no `mirabase` server: joining the worktree gives it no tools. */
+export function projectWithoutTools(root, project) {
+  const main = mainAsProject(root, project);
+  return main === undefined || readJsonFile(join(main, ".mcp.json"))?.mcpServers?.mirabase !== undefined ? undefined : main;
+}
 const repoOf = ({ root, record }) => sharedGit(root) ?? (record.repo === undefined ? undefined : realOf(record.repo));
 const sameRepo = (a, b) => repoOf(a) !== undefined && repoOf(a) === repoOf(b);
 
@@ -2375,7 +2396,7 @@ export function refuseOwnServers(dir, kinds, joining, addresses, env = process.e
   ].join(" ") + all.map(({ kind }) => instead[kind]).join(""));
 }
 
-/** Said in the first session of a worktree that joined by itself next to a server of the user's own; "" after that. */
+/** Said in the first session of a worktree that joined by itself without a server of this tool in a file; "" after that. */
 export function ownServerNote(dir, env = process.env) {
   const found = trustedAgent(dir, env);
   if (!Array.isArray(found?.record?.untold)) return "";
@@ -2385,12 +2406,31 @@ export function ownServerNote(dir, env = process.env) {
   } catch {
     // Said again next time.
   }
-  const own = untold.filter(({ closed }) => !closed);
+  const own = untold.filter(({ closed, missing }) => !closed && !missing);
   return [
     ...(own.length === 0 ? [] : [`Mirabase: this worktree joined, but its ${own.map((s) => serverPlace(s.rel, s)).join(" and ")} already had a \`mirabase\` server that this plugin did not write. It was left unchanged, so the \`mirabase\` tools here come from that server. Tell the user once.`]),
     ...untold.filter(({ closed }) => closed).map(({ rel }) => `Mirabase: this worktree joined, but its ${rel} defines all MCP servers on one line. Mirabase was not added, so Codex has no \`mirabase\` tools here. Tell the user once.`),
+    ...untold.filter(({ missing }) => missing).map(({ rel }) => `Mirabase: this worktree joined. Its ${rel} has no Mirabase server and was left unchanged, so Codex has no \`mira.*\` tools here. Run \`${teamCommand()} ${record.person === undefined ? `assign --role ${record.role} --codex` : "join"}\` in this worktree to add them. Tell the user once.`),
   ].join("\n");
 }
+
+/** Said once in a joined worktree whose session has the main folder as its project, when there are no tools in that one. */
+export function mainFolderNote(dir, env = process.env) {
+  const found = trustedAgent(dir, env);
+  const main = found?.record === undefined || found.record.told_main === true || found.agent.mcp === "none" ? undefined : projectWithoutTools(found.root, env.CLAUDE_PROJECT_DIR);
+  if (main === undefined) return "";
+  const { recorded_at: when, ...record } = found.record;
+  try {
+    recordCheckout(found.root, { ...record, told_main: true }, env);
+  } catch {
+    // Said again next time.
+  }
+  const command = record.person === undefined ? "/mirabase:team-assign --role <role>" : "/mirabase:team-join";
+  return `Mirabase: this session reads .mcp.json from the main folder ${main} instead of this worktree. That file has no \`mirabase\` server. If the \`mira.*\` tools are missing, run \`${command} --dir ${quote(main)}\` and start a new session. Tell the user once.`;
+}
+
+/** How the setup command is started from a shell. */
+export const teamCommand = () => `node ${quote(join(dirname(dirname(pluginHookScript())), "bin", "mirabase-team.mjs"))}`;
 
 /** The plugin's hook script, as the settings name it. */
 export const pluginHookScript = () => join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "hooks", "mirabase.mjs");
@@ -2433,6 +2473,8 @@ export function assignCheckout(options, env = process.env) {
   if (!options.byHook) refuseOwnServers(top, kinds, options.person !== undefined, [options.apiUrl], env);
   useMcp &&= !untold.some(({ kind }) => kind === "mcp");
   useCodex &&= !untold.some(({ kind }) => kind === "codex");
+  const main = useCodex ? mainFolder(top) : undefined;
+  if (main !== undefined && hookCommands(join(main, ".codex", "hooks.json")).length === 0) warnings.push(`In a worktree, Codex runs only the main folder's hooks, and ${main} has no Mirabase hooks for Codex. Join the main folder with Codex too, or no Mirabase hooks will run in Codex here.`);
   const shim = writeHookShim(env);
   const agent = {
     space: options.space,
@@ -2721,11 +2763,14 @@ const hookCommands = (file) => Object.values(readJsonFile(file)?.hooks ?? {}).fl
  * The settings file whose copy of a hook runs in this checkout, or undefined: then the plugin's own copy runs. The file
  * must be one the host reads here, and the scripts its command names must exist (the folder of an older plugin version is
  * removed by an update). In a worktree Claude Code also reads the main folder's settings.local.json, except on Windows,
- * and a session has the settings.json of its project folder, which for the desktop app is the main folder.
+ * and a session has the settings.json of its project folder. With the main folder as its project it reads only that
+ * one's. Codex runs only the main folder's hooks in a worktree.
  */
 export function settingsWithHook(root, event, host = "claude", env = process.env) {
   const shared = process.platform === "win32" ? undefined : sharedGit(root);
-  const files = host === "codex" ? [join(root, ".codex", "hooks.json")]
+  const project = mainAsProject(root, env.CLAUDE_PROJECT_DIR);
+  const files = host === "codex" ? [join(mainFolder(root) ?? root, ".codex", "hooks.json")]
+    : project !== undefined ? [".claude/settings.local.json", ".claude/settings.json"].map((rel) => join(project, rel))
     : [
       ...[".claude/settings.local.json", ".claude/settings.json"].map((rel) => join(root, rel)),
       ...(shared === undefined ? [] : [join(dirname(shared), ".claude", "settings.local.json")]),
@@ -2738,9 +2783,10 @@ export function settingsWithHook(root, event, host = "claude", env = process.env
  * A linked worktree of a checkout that joined a team on this machine, opened without its own agent.json (made by a tool
  * that did not run `mirabase-team assign`): it joins as the main checkout's `worktree_role`. Written are agent.json,
  * this machine's record and, when the worktree has none, the `.mcp.json` git did not copy into it: without that the
- * mira.* tools of somebody who joined with a key file are missing there. Claude Code reads `.mcp.json` before the
- * hooks run, so the tools are there from the worktree's second session on. A `mirabase` server that is in the file already
- * stays, and ownServerNote says so.
+ * mira.* tools of somebody who joined with a key file are missing there. The same goes for `.codex/config.toml` when the
+ * main checkout joined with Codex; its hooks come from the main checkout. Both are read before the hooks run, so the tools
+ * are there from the worktree's second session on. A `mirabase` server that is in a file already stays, and ownServerNote
+ * says so, or that Codex has none.
  */
 export function inheritAssignment(cwd, env = process.env) {
   const top = git(cwd, ["rev-parse", "--show-toplevel"]);
@@ -2777,25 +2823,33 @@ export function inheritAssignment(cwd, env = process.env) {
     tool: "mirabase-team",
   };
   // Only where git keeps the file out of sight already (the main checkout's exclude holds for its worktrees).
-  const mcp = (parent.mcp === "helper" || parent.mcp === "env") && !existsSync(join(top, ".mcp.json")) && git(top, ["check-ignore", ".mcp.json"]) !== ""
-    ? mcpEntry(parent.mcp, main.record.api_url, writeHookShim(env), top) : undefined;
-  let untold = [];
-  try {
-    if (parent.mcp === "helper" || parent.mcp === "env") untold = ownServers(top, ["mcp"], env, [main.record.api_url]);
-  } catch {
-    // A file that cannot be read is left alone too.
+  const kinds = [...(parent.mcp === "helper" || parent.mcp === "env" ? ["mcp"] : []), ...(parent.codex === true ? ["codex"] : [])];
+  const servers = {};
+  const untold = [];
+  for (const kind of kinds) {
+    const rel = SERVER_FILES[kind];
+    if (!existsSync(join(top, rel)) && git(top, ["check-ignore", rel]) !== "") {
+      servers[kind] = kind === "mcp" ? mcpEntry(parent.mcp, main.record.api_url, writeHookShim(env), top) : codexSection(main.record.api_url);
+      continue;
+    }
+    try {
+      const own = ownServers(top, [kind], env, [main.record.api_url]);
+      untold.push(...own);
+      if (kind === "codex" && own.length === 0 && readServer(kind, targetOf(join(top, rel))).here === undefined) untold.push({ kind, rel, missing: true });
+    } catch {
+      // A file that cannot be read is left alone too.
+    }
   }
   // What an earlier join of this folder wrote stays known.
   const again = isJoined(earlier) ? earlier : undefined;
   const wrote = again === undefined ? {} : wroteOf({ root: top, at: realOf(top), record: again }, env);
   recordCheckout(top, {
     space: main.record.space, role, instance, api_url: main.record.api_url, key_file: keyFile, hooks: parent.hooks, ...whoOf(person, main.record.space_name),
-    wrote: { ...wrote, ...(mcp === undefined ? {} : { mcp: [mcp] }) }, linked: again?.linked, repo: common, excluded: again?.excluded ?? [], ...(untold.length === 0 ? {} : { untold }),
+    wrote: { ...wrote, ...Object.fromEntries(Object.entries(servers).map(([kind, server]) => [kind, [server]])) }, linked: again?.linked, repo: common, excluded: again?.excluded ?? [], ...(untold.length === 0 ? {} : { untold }),
   }, env);
-  writeJson(join(top, AGENT_FILE), agent);
-  if (mcp === undefined) return agent;
-  writeJson(join(top, ".mcp.json"), { mcpServers: { mirabase: mcp } });
-  return { ...agent, toolsNextTime: true };
+  writeJson(join(top, AGENT_FILE), { ...agent, ...(servers.codex === undefined ? {} : { codex: true }) });
+  for (const [kind, server] of Object.entries(servers)) writeServer(kind, join(top, SERVER_FILES[kind]), server);
+  return { ...agent, toolsNextTime: { claude: servers.mcp !== undefined, codex: servers.codex !== undefined } };
 }
 
 /**

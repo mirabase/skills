@@ -5,6 +5,7 @@
 //
 //   mirabase-team join   --key-file <file with mode 600> [--space <Space>] [--name <short name>] [--dir <folder>]
 //                        [--api-url <address>] [--hooks settings|plugin] [--no-codex]
+//                        [--project <the session's project folder, from Claude Code>]
 //   mirabase-team join   --no [--dir <folder>]     not the Space this repository suggests; not asked again here
 //   mirabase-team status [--dir <folder>]          where this folder looks first, where it saves, who can read that
 //   mirabase-team leave  [--dir <folder> | --all] [--delete-key [<key file>]]   takes the folder (or every folder on this computer)
@@ -39,6 +40,7 @@ import { fileURLToPath } from "node:url";
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
   AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile, isJoined, joinedCheckout, joinedFolders,
+  mainFolder, projectWithoutTools,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
   nearestRecord, readCheckouts, recordCheckout, releaseCheckout, refuseOwnServers, removeLeftovers, serverPlace, settingsWithHook, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
 } from "../hooks/team.mjs";
@@ -448,6 +450,8 @@ async function joinTeam(opts) {
     return;
   }
 
+  const main = typeof opts.project === "string" && typeof opts.dir !== "string" ? projectWithoutTools(dir, opts.project) : undefined;
+  if (main !== undefined) fail(`This session is in a worktree but reads its settings and tools from the main folder ${main}. Nothing was changed. Run the command again with \`--dir "${main}"\` to join the main folder. Its worktrees then join automatically.`);
   const codex = opts["no-codex"] !== true && codexInstalled();
   orFail(checkoutsToChange);
   const files = typeof opts["key-file"] === "string" ? [resolve(opts["key-file"])] : storedKeyFiles();
@@ -516,7 +520,11 @@ async function leave(opts) {
   else {
     const dir = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
     const found = joinedCheckout(dir);
-    if (found?.untrusted) fail(`${found.file} was not made on this computer: it came with the repository and is already ignored. Nothing was changed`);
+    if (found?.untrusted) {
+      const tracked = spawnSync("git", ["ls-files", "--error-unmatch", AGENT_FILE], { cwd: found.root }).status === 0;
+      fail(tracked ? `${found.file} was not made on this computer: it came with the repository and is already ignored. Nothing was changed`
+        : `${found.file} was not created for this folder on this computer, so the hooks already ignore it. Nothing was changed. If this folder is a copy of a joined folder, its .mcp.json can still use that folder's key. To disconnect the copy, delete its .mirabase folder and remove the \`mirabase\` server from .mcp.json and .codex/config.toml.`);
+    }
     if (found === undefined) {
       // The key this folder used, kept when it left.
       const kept = nearestRecord(dir)?.[1].left_key;
@@ -560,6 +568,9 @@ async function leave(opts) {
       say(rels.length === 1 ? `${rels[0]} is shared with ${to}, which is still joined. The Mirabase entry stays until you run \`leave\` there.` : `${rels.slice(0, -1).join(", ")} and ${rels.at(-1)} are shared with ${to}, which is still joined. The Mirabase entries stay until you run \`leave\` there.`);
     }
     if (opts.all !== true && others.length > 0) say(`Still joined, worktrees of the same repository:\n${others.map((o) => `  ${o}`).join("\n")}`);
+    // Codex runs hooks in a worktree when that has a `.codex` folder, and takes them from the main folder.
+    const noHooks = opts.all !== true && there && changed.includes(".codex/hooks.json") ? others.filter((o) => mainFolder(o) === realpathSync(top) && existsSync(join(o, ".codex"))) : [];
+    if (noHooks.length > 0) say(`In a worktree, Codex runs only the main folder's hooks, so Mirabase hooks no longer run in Codex in these worktrees:\n${noHooks.map((o) => `  ${o}`).join("\n")}\nJoin the main folder again to restore them.`);
   }
   // Before the key goes: a session still open in the folder does not release what it was editing any more.
   const released = await Promise.all(left.map((config) => releaseCheckout({ ...config, deadline: Date.now() + RELEASE_MS }).catch(() => false)));
