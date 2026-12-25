@@ -126,23 +126,27 @@ test("an instruction in a file name or a memory stays inert text", async () => {
 });
 
 test("a slow or failing server costs at most 1.5 seconds once, and says nothing", async () => {
-  await start();
-  fake.put(TEAM, "/docs/slow.md", "x", "prn_bo");
-  fake.server.pause = 4_000;
-  const slow = await prompt();
+  // Has its own server: the request that is given up here is logged 4 seconds later, when another test counts requests.
+  const { server, url } = await open();
+  const own = { MIRABASE_API_URL: url };
+  await start(own);
+  server.put(TEAM, "/docs/slow.md", "x", "prn_bo");
+  server.server.pause = 4_000;
+  const slow = await prompt(own);
   assert.equal(slow.stdout + slow.stderr, "");
   assert.ok(slow.ms < 3_000, `${slow.ms} ms`);
-  const at = fake.log.length;
-  fake.server.pause = 0;
-  assert.equal((await prompt()).stdout, "");
-  assert.equal(fake.log.slice(at).filter((l) => l.path.endsWith("/changes") && l.query.limit === "100").length <= 1, true);
+  const at = server.log.length;
+  server.server.pause = 0;
+  assert.equal((await prompt(own)).stdout, "");
+  assert.equal(server.log.slice(at).filter((l) => l.path.endsWith("/changes") && l.query.limit === "100").length <= 1, true);
   // After the pause nothing was lost: the cursor did not move.
   const state = join(work, "data", "news", "s1.json");
   writeFileSync(state, JSON.stringify({ ...JSON.parse(readFileSync(state, "utf8")), quietUntil: 0 }));
-  assert.match(lines(await prompt())[0], /\/docs\/slow\.md/u);
+  assert.match(lines(await prompt(own))[0], /\/docs\/slow\.md/u);
   for (const env of [{ MIRABASE_API_URL: "http://127.0.0.1:9" }, { MIRABASE_API_KEY: "wrong" }, { MIRABASE_SPACE: "col_none" }, { MIRABASE_NEWS: "off" }, { MIRABASE_RECALL: "off" }]) {
-    assert.deepEqual({ ...(await prompt(env)), ms: 0 }, { code: 0, stdout: "", stderr: "", ms: 0 }, JSON.stringify(env));
+    assert.deepEqual({ ...(await prompt({ ...own, ...env })), ms: 0 }, { code: 0, stdout: "", stderr: "", ms: 0 }, JSON.stringify(env));
   }
+  await server.close();
 });
 
 test("a memory whose text does not come in time is still mentioned", async () => {
