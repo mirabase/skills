@@ -160,8 +160,9 @@ test("a join that cannot work changes nothing on disk, and exits with an error",
     assert.match(result.stderr, message, name);
     assert.deepEqual(files(lee.home), before_, name);
   }
-  // A write that fails half-way is undone: `.mcp.json` is there and is not JSON.
-  writeFileSync(join(lee.dir, ".mcp.json"), "not json");
+  // A write that fails half-way is undone: the settings are there and are not JSON.
+  mkdirSync(join(lee.dir, ".claude"), { recursive: true });
+  writeFileSync(join(lee.dir, ".claude", "settings.local.json"), "not json");
   const broken = files(lee.home);
   const half = await joinIt(lee, "--key-file", join(lee.home, "ok.env"));
   assert.equal(half.code, 1);

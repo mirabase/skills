@@ -1296,7 +1296,7 @@ async function main(event, args, preset) {
   if (event === "session-start") {
     const text = config.team ? await teamSessionStartText(config, session.cwd, session.sessionId) : await sessionStartText(config, session.cwd, session.sessionId);
     const suggested = config.team || found?.untrusted ? undefined : openSuggestion(where);
-    answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime ? TOOLS_NEXT_TIME : ""].filter(Boolean).join("\n"), config.shown);
+    answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime ? TOOLS_NEXT_TIME : "", config.team ? team.ownServerNote(where) : ""].filter(Boolean).join("\n"), config.shown);
     followOff(config, event, session);
     await tidyLeases(config, session);
     return;

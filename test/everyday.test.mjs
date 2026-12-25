@@ -372,9 +372,9 @@ test("leave takes out what join wrote and nothing else", async () => {
   assert.ok(!existsSync(key));
 });
 
-test("a server of one's own named mirabase, and one's own exclude lines, are there again after leaving", async () => {
-  const mcp = { mcpServers: { mirabase: { type: "http", url: "https://example.com/mcp/lean" }, gh: { command: "gh-mcp" } } };
-  const toml = 'model = "x"\n# mine\n[mcp_servers.mirabase]\nurl = "https://example.com/mcp"\nbearer_token_env_var = "MY_KEY"\n\n[mcp_servers.mirabase.env]\nA = "1"\n\n# about the other one\n[mcp_servers.other]\nurl = "u"\n';
+test("one's own servers, comments and exclude lines are as they were after leaving", async () => {
+  const mcp = { mcpServers: { mine: { type: "http", url: "https://example.com/mcp/lean" }, gh: { command: "gh-mcp" } } };
+  const toml = 'model = "x"\n# mine\n[mcp_servers.mine]\nurl = "https://example.com/mcp"\nbearer_token_env_var = "MY_KEY"\n\n[mcp_servers.mine.env]\nA = "1"\n\n# about the other one\n[mcp_servers.other]\nurl = "u"\n';
   const amy = await person(AMY, {
     join: false,
     before: (dir) => {
@@ -389,16 +389,12 @@ test("a server of one's own named mirabase, and one's own exclude lines, are the
   writeFileSync(exclude, "/notes\n/.codex/hooks.json\n");
   const seen = git(amy.dir, "status", "--short");
   const read = (...path) => readFileSync(join(amy.dir, ...path), "utf8");
-  const join1 = await amy.cli(["join", "--hooks", "settings", "--key-file", amy.file]);
-  assert.match(join1.stderr, /\.mcp\.json already had a server named `mirabase`/u);
-  assert.match(join1.stderr, /config\.toml already had a server named `mirabase`/u);
-  assert.doesNotMatch(read(".codex", "config.toml"), /MY_KEY/u);
-  assert.match(read(".codex", "config.toml"), /# about the other one\n\[mcp_servers\.other\]/u);
-  // Joining again does not take its own entries for the person's.
-  assert.doesNotMatch((await amy.cli(["join", "--hooks", "settings", "--key-file", amy.file])).stderr, /already had/u);
-  assert.match((await amy.cli(["leave"])).stdout, /Restored your own `mirabase` server in \.mcp\.json and \.codex\/config\.toml/u);
+  // Twice: joining again takes the place of the first entry.
+  for (let i = 0; i < 2; i += 1) assert.equal((await amy.cli(["join", "--hooks", "settings", "--key-file", amy.file])).code, 0);
+  assert.equal(read(".codex", "config.toml").split("[mcp_servers.mirabase]").length, 2);
+  assert.ok(read(".codex", "config.toml").startsWith(toml));
+  await amy.cli(["leave"]);
   assert.deepEqual(JSON.parse(read(".mcp.json")), mcp);
-  assert.deepEqual(Object.keys(JSON.parse(read(".mcp.json")).mcpServers), ["mirabase", "gh"]);
   assert.equal(read(".codex", "config.toml"), toml);
   assert.equal(readFileSync(exclude, "utf8"), "/notes\n/.codex/hooks.json\n");
   assert.equal(git(amy.dir, "status", "--short"), seen);

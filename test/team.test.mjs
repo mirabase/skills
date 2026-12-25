@@ -12,7 +12,7 @@ import { after, before, test } from "node:test";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 
-import { editedPaths, gitInfo, instanceName, leaseDir, leaseFile, leaseScope, mergeCodexToml, mergeHooks, shellTargets, shortSession, validLease } from "../hooks/team.mjs";
+import { editedPaths, gitInfo, instanceName, leaseDir, leaseFile, leaseScope, mergeHooks, shellTargets, shortSession, validLease } from "../hooks/team.mjs";
 import { createFakeMirabase } from "./team-fake-server.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -571,11 +571,6 @@ test("S13b apply_patch and settings merging, as functions", async (t) => {
   await t.test("our hooks are replaced, everyone else's kept", () => {
     const merged = mergeHooks({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo mine" }, { type: "command", command: "node /old/mirabase.mjs stop --via settings" }] }] } }, { Stop: [{ hooks: [{ type: "command", command: "node /new/mirabase.mjs stop --via settings" }] }] }, "mirabase.mjs");
     assert.deepEqual(merged.hooks.Stop.flatMap((g) => g.hooks.map((h) => h.command)), ["echo mine", "node /new/mirabase.mjs stop --via settings"]);
-  });
-  await t.test("config.toml: the mirabase section is replaced, other sections kept", () => {
-    const text = mergeCodexToml('model = "o"\n\n[mcp_servers.mirabase]\nurl = "old"\n\n[mcp_servers.mirabase.env]\nA = "1"\n\n[profiles.x]\nmodel = "y"\n', "https://api.mirabase.io");
-    assert.ok(text.includes('model = "o"') && text.includes("[profiles.x]") && !text.includes('url = "old"') && !text.includes("[mcp_servers.mirabase.env]"));
-    assert.match(text, /url = "https:\/\/api\.mirabase\.io\/mcp"/u);
   });
 });
 
