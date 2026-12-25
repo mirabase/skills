@@ -72,7 +72,7 @@ export const nameOf = (space, ref) => (space === undefined ? oneLine(ref, 80) : 
  *   own         the user's own Space, and `ownReaders`, the same for that one
  *   others      names of the other Spaces the key reaches
  *   unchosen    several Spaces, none named and none the user's own: session start reads nothing
- *   save        undefined (nowhere), or `{ space, name, readers }`
+ *   save        undefined (nowhere, also when `unchosen`), or `{ space, name, readers }`
  */
 export async function placeOf(config) {
   const [spaces, counted] = await Promise.all([
@@ -91,7 +91,8 @@ export async function placeOf(config) {
   const here = { space: config.space, name, readers };
   const others = (spaces ?? []).filter((s) => s !== current).map((s) => nameOf(s));
   let save;
-  if (config.captureMode === "on") save = here;
+  if (unchosen) save = undefined;
+  else if (config.captureMode === "on") save = here;
   else if (config.captureMode === "auto" && readers === 1) save = here;
   else if (config.captureMode === "auto" && own !== undefined && own !== current && ownReaders === 1) save = { space: own.id, name: nameOf(own), readers: 1 };
   return { spaces, current, name, readers, own, ownReaders, others, unchosen, save };
@@ -100,6 +101,7 @@ export async function placeOf(config) {
 /** Where the conversation goes, in one line, for the session start. */
 export function captureLine(config, place) {
   const own = "Do not send it with mira.conversation.ingest.";
+  if (config.captureUnknown !== undefined) return `Mirabase plugin: MIRABASE_CAPTURE is ${config.captureUnknown}, which is neither on nor off, so this conversation is not saved. ${own}`;
   if (config.captureMode === "off") return `Mirabase plugin: saving conversations is turned off for this session. ${own.replace("it", "this conversation")}`;
   if (place.unchosen) return `Mirabase plugin: this conversation is not saved, because no Space is chosen. ${own}`;
   if (place.save === undefined) {

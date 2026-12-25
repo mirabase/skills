@@ -93,6 +93,18 @@ function pause(config, sid, state, result) {
   save(config, sid, { ...state, misses, quietUntil: Date.now() + Math.max(first, Math.min(first * 3 ** (misses - 1), LONGEST_BACKOFF_MS)) });
 }
 
+/** Whether the last request of this session got no answer: the next one is a try, not worth a long wait. */
+export const serverMissed = (config, sid) => (stored(config, sid)?.misses ?? 0) > 0;
+
+/** For the hooks that ask something else than the feed: a failure starts the same pause, an answer ends it. */
+export function noteAnswer(config, sid, result) {
+  if (!sid) return;
+  const state = stored(config, sid);
+  if (result.status === 0) {
+    if (!serverQuiet(config, sid)) pause(config, sid, state ?? { apiUrl: config.apiUrl, space: config.space }, result);
+  } else if ((state?.misses ?? 0) > 0) save(config, sid, { ...state, quietUntil: 0, misses: 0 });
+}
+
 const SHAPES = [{ ops: true, exclude: true }, { ops: false, exclude: true }, { ops: false, exclude: false }];
 const SHAPE_TTL_MS = 60 * 60_000;
 const shapeFile = (config) => join(config.dataDir, "news-feed.json");

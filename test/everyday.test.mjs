@@ -181,6 +181,19 @@ test("a server that never answers costs time at the start, and not again at ever
     const second = JSON.parse(readFileSync(file, "utf8"));
     assert.equal(second.misses, 2);
     assert.ok(second.quietUntil - Date.now() > 20_000);
+    // Joined: a stop does not wait for it either, and the context that is still owed is only tried.
+    const joined = await person(AMY);
+    const checkouts = join(joined.home, ".config", "mirabase", "team", "checkouts.json");
+    writeFileSync(checkouts, readFileSync(checkouts, "utf8").replaceAll(API, env.MIRABASE_API_URL));
+    await joined.hook("session-start", { session_id: "hole2", source: "startup" });
+    writeFileSync(join(joined.dir, "a.js"), "1");
+    await joined.hook("post-tool", edit(joined.dir, "a.js", "hole2"));
+    asked = 0;
+    for (const event of ["stop", "stop", "pre-compact"]) await joined.hook(event, { session_id: "hole2", last_assistant_message: "done" });
+    assert.equal(asked, 0);
+    const quiet = join(joined.home, "data", "news", "hole2.json");
+    writeFileSync(quiet, JSON.stringify({ ...JSON.parse(readFileSync(quiet, "utf8")), quietUntil: 0 }));
+    assert.ok((await joined.hook("user-prompt", { session_id: "hole2", prompt: "go on" })).ms < 2_600);
     // Back again: the next prompt after the pause gets its context.
     writeFileSync(file, JSON.stringify({ ...second, apiUrl: API, quietUntil: 0 }));
     fake.put(TEAM, "/docs/launch.md", "The launch date is Friday.", "prn_bo");
@@ -206,8 +219,8 @@ test("why the server was not reached, and a fix that fits", async () => {
   const file = join(joined.home, ".config", "mirabase", "team", "checkouts.json");
   writeFileSync(file, readFileSync(file, "utf8").replaceAll(API, closed));
   const text = (await joined.hook("session-start", { session_id: "why2", source: "startup" })).stdout;
-  assert.match(text, /Fix: check this computer's internet connection/u);
-  assert.doesNotMatch(text, /MIRABASE_API_URL/u);
+  assert.match(text, /refused the connection.*Fix: start the server, or ask the person who runs it whether it is running/u);
+  assert.doesNotMatch(text, /MIRABASE_API_URL|internet/u);
 });
 
 // ---------- what the person is told ----------
@@ -216,11 +229,69 @@ test("the person is told once where the conversation is saved, and again when th
   const amy = await person(AMY, { join: false });
   const start = (env = {}) => amy.hook("session-start", { session_id: "told", source: "startup" }, { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API, ...env });
   const first = await start();
-  assert.equal(first.shown, 'Mirabase saves this conversation to "Amy", where only you can read it. Set MIRABASE_CAPTURE=off to disable saving.');
+  const where = API.replace("http://", "");
+  const off = "To turn this off, set MIRABASE_CAPTURE=off and restart Claude Code. Everything before the restart is still saved.";
+  assert.equal(first.shown, `Mirabase is saving this conversation to your Space "Amy" on ${where}. You are the only member. ${off}`);
   assert.match(first.stdout, /this conversation is saved to "Amy"/u);
   assert.equal((await start()).shown, undefined);
   const shared = await start({ MIRABASE_SPACE: TEAM, MIRABASE_CAPTURE: "on" });
-  assert.equal(shared.shown, 'Mirabase saves this conversation to "Design", where 2 members can read it. Set MIRABASE_CAPTURE=off to disable saving.');
+  assert.equal(shared.shown, `Mirabase is saving this conversation to the Space "Design" on ${where}. Its 2 members can read it. ${off}`);
+});
+
+/** A transcript with one question and one answer. */
+function transcript(home, name) {
+  const file = join(home, `${name}.jsonl`);
+  const line = (type, content, at) => JSON.stringify({ type, uuid: `${name}-${type}`, timestamp: `2026-12-25T10:00:0${at}.000Z`, message: { role: type, content } });
+  writeFileSync(file, `${line("user", "hello", 1)}\n${line("assistant", [{ type: "text", text: "hi" }], 2)}\n`);
+  return file;
+}
+
+test("a conversation saved where nobody could see the notice is told at the next chance", async () => {
+  const env = { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API };
+  // `claude -p`: nobody reads what a hook shows there.
+  const amy = await person(AMY, { join: false });
+  const headless = { ...env, CLAUDE_CODE_SESSION_ATTENDED: "0" };
+  await amy.hook("session-start", { session_id: "p1", source: "startup" }, headless);
+  await amy.hook("session-end", { session_id: "p1", transcript_path: transcript(amy.home, "p1") }, headless);
+  const next = { session_id: "p2", source: "startup" };
+  assert.match((await amy.hook("session-start", next, env)).shown, /^Mirabase is saving this conversation to your Space "Amy"/u);
+  assert.equal((await amy.hook("session-start", next, env)).shown, undefined);
+
+  // The server is busy when the first session starts and back when it stops.
+  const late = await person(AMY, { join: false });
+  fake.server.answerWith = 503;
+  assert.equal((await late.hook("session-start", { session_id: "l1", source: "startup" }, env)).shown, undefined);
+  fake.server.answerWith = undefined;
+  const stop = { session_id: "l1", transcript_path: transcript(late.home, "l1") };
+  assert.equal((await late.hook("stop", stop, { ...env, MIRABASE_CAPTURE_EVERY: "1" })).stdout, "");
+  assert.match(JSON.parse((await late.hook("stop", stop, env)).stdout).systemMessage, /^Mirabase is saving this conversation to your Space "Amy"/u);
+  assert.equal((await late.hook("stop", stop, env)).stdout, "");
+  assert.equal((await late.hook("session-start", next, env)).shown, undefined);
+
+  // It went to another Space than the next session's.
+  const other = await person(AMY, { join: false });
+  const shared = { ...env, MIRABASE_SPACE: TEAM, MIRABASE_CAPTURE: "on" };
+  await other.hook("session-end", { session_id: "o1", transcript_path: transcript(other.home, "o1") }, shared);
+  const told = (await other.hook("session-start", next, env)).shown;
+  assert.match(told, /saving this conversation to your Space "Amy".* saved an earlier conversation to the Space "Design"/u);
+});
+
+test("nothing is said to be saved while no Space is chosen, and nothing is", async () => {
+  const CAT = "mb_test_everyday_cat_must_not_leak";
+  const own = createFakeMirabase({ keys: { [CAT]: { principal_id: "prn_cat", kind: "human", roles: ["member"], display_name: "Cat", capabilities: ["knowledge:read", "knowledge:write"] } } });
+  const url = await own.listen();
+  try {
+    for (const id of ["col_x", "col_y"]) own.describe(id, { name: id, members: { prn_cat: { role: "editor" }, prn_bo: { role: "editor" } } });
+    const cat = await person(CAT, { join: false });
+    const env = { MIRABASE_API_KEY: CAT, MIRABASE_API_URL: url, MIRABASE_CAPTURE: "on" };
+    const start = await cat.hook("session-start", { session_id: "un", source: "startup" }, env);
+    assert.match(start.stdout, /is not saved, because no Space is chosen/u);
+    assert.equal(start.shown, undefined);
+    await cat.hook("session-end", { session_id: "un", transcript_path: transcript(cat.home, "un") }, env);
+    assert.equal(own.ingested.length, 0);
+  } finally {
+    await own.close();
+  }
 });
 
 test("without a key the person is told once what is missing; nothing is said about a session that is not saved", async () => {
@@ -235,8 +306,17 @@ test("without a key the person is told once what is missing; nothing is said abo
 test("off is off in every spelling, and a word that means nothing does not save where others read", async () => {
   const amy = await person(AMY, { join: false });
   const line = async (value) => (await amy.hook("session-start", { session_id: "spelling", source: "startup" }, { MIRABASE_API_KEY: BO, MIRABASE_API_URL: API, MIRABASE_SPACE: TEAM, MIRABASE_CAPTURE: value })).stdout.split("\n")[0];
-  for (const value of ["off", "false", "0", "No"]) assert.match(await line(value), /saving conversations is turned off/u, value);
-  assert.match(await line("ture"), /is not saved: "Design" is shared by 2 members/u);
+  for (const value of ["off", "false", "0", "No", "n", "disable", "disabled", '"off"']) assert.match(await line(value), /saving conversations is turned off/u, value);
+  assert.match(await line("ture"), /MIRABASE_CAPTURE is "ture", which is neither on nor off, so this conversation is not saved/u);
+  assert.match(await line("auto"), /is not saved: "Design" is shared by 2 members/u);
+  const cat = await person(AMY, { join: false });
+  const own = { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API, MIRABASE_CAPTURE: "ture" };
+  const said = async () => (await cat.hook("session-start", { session_id: "ture", source: "startup" }, own)).shown;
+  assert.equal(await said(), 'Mirabase is not saving this conversation: MIRABASE_CAPTURE is "ture". Set it to on or off.');
+  assert.equal(await said(), undefined);
+  const before = fake.ingested.length;
+  await cat.hook("session-end", { session_id: "ture", transcript_path: transcript(cat.home, "ture") }, own);
+  assert.equal(fake.ingested.length, before);
   for (const value of ["on", "true", "1"]) assert.match(await line(value), /is saved to "Design" \(2 members can read it\)/u, value);
 });
 
@@ -276,16 +356,90 @@ test("leave takes out what join wrote and nothing else", async () => {
   const left = await amy.cli(["leave"]);
   assert.equal(left.code, 0, left.stderr);
   assert.match(left.stdout, /^Left "Design" \(/u);
-  assert.match(left.stdout, /Pass --delete-key to delete it/u);
+  assert.match(left.stdout, /Run `leave --delete-key` to delete it/u);
   const json = (...path) => JSON.parse(readFileSync(join(amy.dir, ...path), "utf8"));
   assert.deepEqual(json(".mcp.json"), own);
   assert.deepEqual(json(".claude", "settings.local.json"), settings);
   assert.equal(readFileSync(join(amy.dir, ".codex", "config.toml"), "utf8"), toml);
   assert.ok(!existsSync(join(amy.dir, ".codex", "hooks.json")) && !existsSync(join(amy.dir, ".mirabase")));
-  // Lines for files of the person's own stay out of sight: this tool cannot tell who wrote those.
-  assert.equal(readFileSync(exclude, "utf8").includes(".mirabase"), excluded.includes(".mirabase"));
+  assert.equal(readFileSync(exclude, "utf8"), excluded);
   assert.match((await amy.hook("session-start", { session_id: "gone", source: "startup" })).stdout, /no key is set up on this computer/u);
   assert.match((await amy.cli(["leave"])).stdout, /has not joined a Space\. Nothing was changed\./u);
+  // What was printed works: the key goes although the folder left before.
+  const key = join(amy.home, ".config", "mirabase", "team", TEAM, "member.env");
+  assert.ok(existsSync(key));
+  assert.match((await amy.cli(["leave", "--delete-key"])).stdout, /Deleted .*member\.env/u);
+  assert.ok(!existsSync(key));
+});
+
+test("a server of one's own named mirabase, and one's own exclude lines, are there again after leaving", async () => {
+  const mcp = { mcpServers: { mirabase: { type: "http", url: "https://example.com/mcp/lean" }, gh: { command: "gh-mcp" } } };
+  const toml = 'model = "x"\n# mine\n[mcp_servers.mirabase]\nurl = "https://example.com/mcp"\nbearer_token_env_var = "MY_KEY"\n\n[mcp_servers.mirabase.env]\nA = "1"\n\n# about the other one\n[mcp_servers.other]\nurl = "u"\n';
+  const amy = await person(AMY, {
+    join: false,
+    before: (dir) => {
+      mkdirSync(join(dir, ".codex"));
+      writeFileSync(join(dir, ".mcp.json"), JSON.stringify(mcp));
+      writeFileSync(join(dir, ".codex", "config.toml"), toml);
+    },
+  });
+  mkdirSync(join(amy.home, ".codex"));
+  const exclude = join(amy.dir, ".git", "info", "exclude");
+  mkdirSync(dirname(exclude), { recursive: true });
+  writeFileSync(exclude, "/notes\n/.codex/hooks.json\n");
+  const seen = git(amy.dir, "status", "--short");
+  const read = (...path) => readFileSync(join(amy.dir, ...path), "utf8");
+  const join1 = await amy.cli(["join", "--hooks", "settings", "--key-file", amy.file]);
+  assert.match(join1.stderr, /\.mcp\.json already had a server named `mirabase`/u);
+  assert.match(join1.stderr, /config\.toml already had a server named `mirabase`/u);
+  assert.doesNotMatch(read(".codex", "config.toml"), /MY_KEY/u);
+  assert.match(read(".codex", "config.toml"), /# about the other one\n\[mcp_servers\.other\]/u);
+  // Joining again does not take its own entries for the person's.
+  assert.doesNotMatch((await amy.cli(["join", "--hooks", "settings", "--key-file", amy.file])).stderr, /already had/u);
+  assert.match((await amy.cli(["leave"])).stdout, /Restored your own `mirabase` server in \.mcp\.json and \.codex\/config\.toml/u);
+  assert.deepEqual(JSON.parse(read(".mcp.json")), mcp);
+  assert.deepEqual(Object.keys(JSON.parse(read(".mcp.json")).mcpServers), ["mirabase", "gh"]);
+  assert.equal(read(".codex", "config.toml"), toml);
+  assert.equal(readFileSync(exclude, "utf8"), "/notes\n/.codex/hooks.json\n");
+  assert.equal(git(amy.dir, "status", "--short"), seen);
+});
+
+test("leaving in the middle of a session releases what it was editing, or says that others may still be warned", async () => {
+  const amy = await person(AMY);
+  await amy.hook("session-start", { session_id: "mid1-0000", source: "startup" });
+  await amy.hook("pre-tool", edit(amy.dir, "mid.js", "mid1-0000"));
+  const lease = () => listOf(TEAM, "/leases/").map((path) => JSON.parse(fake.read(TEAM, path).text)).find((l) => l.path === "mid.js");
+  assert.equal(lease().released, false);
+  assert.doesNotMatch((await amy.cli(["leave"])).stdout, /Could not notify/u);
+  assert.equal(lease().released, true);
+
+  const bo = await person(BO);
+  const file = join(bo.home, ".config", "mirabase", "team", "checkouts.json");
+  writeFileSync(file, readFileSync(file, "utf8").replaceAll(API, "http://127.0.0.1:9"));
+  const left = await bo.cli(["leave"]);
+  assert.equal(left.code, 0, left.stderr);
+  assert.match(left.stdout, /Could not notify the Space that you stopped editing here\. For up to 30 minutes, others may still be warned/u);
+});
+
+test("leave --all --delete-key takes the keys of every role, and names what stays", async () => {
+  const ADMIN = "mb_test_everyday_admin_must_not_leak";
+  const own = createFakeMirabase({ keys: { [ADMIN]: { principal_id: "prn_admin", kind: "human", roles: ["tenant_admin"], display_name: "Admin", capabilities: ["knowledge:read", "knowledge:write", "knowledge:manage", "memory:confirm"] } } });
+  const url = await own.listen();
+  try {
+    const boss = await person(ADMIN, { join: false });
+    const made = await run(boss.dir, boss.home, [CLI, "init", "--space", "ext:design", "--admin-key-file", boss.file], undefined, { MIRABASE_API_URL: url });
+    assert.equal(made.code, 0, made.stderr);
+    const home = join(boss.home, ".config", "mirabase", "team");
+    const keys = () => execFileSync("find", [home, "-name", "*.env"], { encoding: "utf8" }).trim().split("\n").filter(Boolean);
+    assert.equal(keys().length, 4);
+    assert.match((await boss.cli(["leave"])).stdout, /Kept the lead key in .*lead\.env for `assign`/u);
+    const left = await boss.cli(["leave", "--all", "--delete-key"]);
+    assert.equal(left.code, 0, left.stderr);
+    assert.deepEqual(keys(), []);
+    assert.match(left.stdout, /Kept .*team\.json\. It contains no keys/u);
+  } finally {
+    await own.close();
+  }
 });
 
 test("a folder that had none of the files has none after leaving; a worktree that left stays out", async () => {
@@ -321,8 +475,15 @@ test("leave --all --delete-key leaves no key and no record on the computer; a fi
   assert.match(left.stdout, /Deleted .*member\.env\. The key still works until revoked\./u);
   const home = join(amy.home, ".config", "mirabase", "team");
   const kept = execFileSync("find", [home, "-type", "f"], { encoding: "utf8" });
-  assert.doesNotMatch(kept, /member\.env|mirabase-hook\.mjs/u);
+  assert.doesNotMatch(kept, /member\.env/u);
   assert.deepEqual(JSON.parse(readFileSync(join(home, "checkouts.json"), "utf8")), {});
+  // A session that is still open runs the command it was started with: it must not fail.
+  const shim = join(home, "bin", "mirabase-hook.mjs");
+  assert.ok(left.stdout.includes(`Open sessions may still start ${shim}. Delete it after they close.`), left.stdout);
+  const late = await run(amy.dir, amy.home, [shim, HOOK, "stop", "--via", "settings"], { session_id: "open", cwd: amy.dir });
+  assert.deepEqual([late.code, late.stdout, late.stderr], [0, "", ""]);
+  assert.match((await amy.cli(["leave", "--all"])).stdout, /No folder on this computer has joined a Space/u);
+  assert.ok(!existsSync(shim));
 });
 
 test("the command explains itself", async () => {
