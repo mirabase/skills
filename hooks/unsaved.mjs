@@ -116,10 +116,10 @@ function forgetOld(config) {
 
 /**
  * Keeps when nothing was being saved in this session, and which lines were said then. `told`: whether it was just said
- * that nothing is saved (true) or that it is (false); undefined in a hook that says neither. Returns whether nothing is
- * being saved now.
+ * that nothing is saved (true) or that it is (false); undefined in a hook that says neither. `compacted`: it was said
+ * after a compaction, in the middle of a session. Returns whether nothing is being saved now.
  */
-export function followSaving(config, { sessionId, transcriptPath }, told) {
+export function followSaving(config, { sessionId, transcriptPath }, told, compacted = false) {
   const guess = told ?? !config.capture;
   if (!sessionId) return guess;
   const file = recordOf(config, sessionId);
@@ -134,9 +134,9 @@ export function followSaving(config, { sessionId, transcriptPath }, told) {
       const now = Math.floor(performance.timeOrigin);
       if (transcriptPath && transcriptPath !== record.transcript) Object.assign(record, { transcript: transcriptPath, read: 0, last: [] });
       if (open && told !== undefined) time[1] = now;
-      if (told) record.times.push([now, null]);
       // Saving was turned off in the settings, and this is the first hook to see it: all that was said so far counts.
-      else if (silent && !open) Object.assign(record, { times: [...record.times, [0, null]], read: 0, last: [] });
+      if (!open && !config.capture && (compacted || !told)) Object.assign(record, { times: [...record.times, [0, told ? now : null]], read: 0, last: [] });
+      if (told) record.times.push([now, null]);
       catchUp(record);
       writeAtomic(file, record);
       forgetOld(config);

@@ -1187,7 +1187,7 @@ async function main(event, args, preset) {
   };
   if (event === "session-start") {
     const text = config.team ? await teamSessionStartText(config, session.cwd, session.sessionId) : await sessionStartText(config, session.cwd, session.sessionId);
-    followSaving(config, session, config.unsaved || !config.capture);
+    followSaving(config, session, config.unsaved || !config.capture, input.source === "compact");
     const suggested = config.team || found?.untrusted ? undefined : openSuggestion(where);
     answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime[host] ? toolsNextTime(host) : "", config.team ? team.ownServerNote(where) : "", config.team && host === "claude" ? team.mainFolderNote(where) : ""].filter(Boolean).join("\n"), config.shown);
     await tidyLeases(config, session);

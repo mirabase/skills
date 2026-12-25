@@ -622,6 +622,50 @@ test("saving turned off in the settings a second time leaves out what was said s
   assert.doesNotMatch(savedText(), /SECRET/u);
 });
 
+test("saving turned off in the settings while a compaction runs: what is not saved by then never is", async () => {
+  // Only then: a resume with saving off, and a compaction after somebody joined the Space, leave what waits for later.
+  for (const [source, env, waits] of [["compact", OFF, "SECRET"], ["resume", OFF, "KEEP"], ["compact", {}, "KEEP"]]) {
+    fake.ingested.length = 0;
+    const amy = await person(AMY);
+    const input = { session_id: "slow", transcript_path: amy.file("slow") };
+    const notice = ({ stdout }) => add(amy, "slow", lineId(source, stdout), { type: "attachment", attachment: { type: "hook_success", hookEvent: "SessionStart", content: stdout } });
+    notice(await amy.start("slow"));
+    await amy.stop("slow", {}, "one");
+    fake.server.failing = () => 503;
+    amy.said("slow", `${waits} two`);
+    await amy.hook("pre-compact", input);
+    fake.server.failing = undefined;
+    shared(env !== OFF);
+    notice(await amy.hook("session-start", { ...input, source }, env));
+    await amy.end("slow", env, "SECRET three");
+    shared(false);
+    // Claude Code keeps the same notice only once, so this start leaves no trace in the transcript.
+    await resume(amy, "slow");
+    await amy.end("slow", {}, "four");
+    assert.deepEqual(times("one", "KEEP two", "four"), [1, waits === "KEEP" ? 1 : 0, 1], `${source}: ${savedText()}`);
+    assert.doesNotMatch(savedText(), /SECRET/u, source);
+  }
+});
+
+test("saving turned off and on again in the settings during a session starts again at the next session start, and what is said before never is saved", async () => {
+  for (const source of ["resume", "compact", "fork", "startup"]) {
+    fake.ingested.length = 0;
+    const amy = await person(AMY);
+    await amy.start("back");
+    await amy.stop("back", OFF, "SECRET one");
+    await amy.hook("user-prompt", { session_id: "back", transcript_path: amy.file("back"), prompt: "SECRET two" });
+    await amy.stop("back", {}, "SECRET two");
+    await amy.hook("pre-compact", { session_id: "back", transcript_path: amy.file("back") });
+    assert.equal(fake.ingested.length, 0, source);
+    const after = ["fork", "startup"].includes(source) ? "back-b" : "back";
+    if (source === "fork") await fork(amy, "back", after);
+    else await amy.hook("session-start", { session_id: after, source, transcript_path: amy.file(after) });
+    await amy.end(after, {}, "three");
+    assert.deepEqual(times("three"), [1], `${source}: ${savedText()}`);
+    assert.doesNotMatch(savedText(), /SECRET/u, source);
+  }
+});
+
 test("the notice of a time without saving, kept in the transcript, leaves out nothing that is said after it", async () => {
   const amy = await person(AMY);
   // Claude Code keeps a notice only the first time it is given, so the third start leaves no trace.
