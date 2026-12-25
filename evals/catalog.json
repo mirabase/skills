@@ -252,6 +252,7 @@
     "POST /mcp/full",
     "POST /mcp/lean",
     "POST /v2/api-keys",
+    "POST /v2/api-keys/{key_id}/reveal",
     "POST /v2/api-keys/{key_id}/rotate",
     "POST /v2/entries/{entry_id}/purge",
     "POST /v2/entries/{entry_id}/reprocess",
