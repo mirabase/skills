@@ -37,8 +37,9 @@ import { fileURLToPath } from "node:url";
 import { captureAllowed, consentCommand, pendingTask, redactSecrets, sendTask } from "./experience.mjs";
 import { checkNews, EDIT_EVERY_MS, forgetNews, newsOn, noteAnswer, serverDown, serverMissed, serverQuiet, startNews } from "./news.mjs";
 import { openSuggestion, otherFolderNote, routingLines, spaceListBlock, suggestionNote } from "./routing.mjs";
-import { blockedWhy, captureLine, DEFAULT_NAME, everydayRule, placeOf } from "./spaces.mjs";
+import { blockedWhy, captureLine, DEFAULT_NAME, everydayRule, placeOf, savesNothing } from "./spaces.mjs";
 import * as team from "./team.mjs";
+import { followSaving, leftOut, transcriptLines } from "./unsaved.mjs";
 
 export const VERSION = "0.11.8";
 const MEMORY_PATH = "/.mirabase/memory/MEMORY.md";
@@ -153,8 +154,8 @@ export function settings(env = process.env, host = "claude") {
     every: Number.isInteger(every) && every > 0 ? every : 20,
     dataDir: dataDirOf(env, host),
     /**
-     * What was saved, what was said while saving was off and what the person was told: one folder for the plugin's own
-     * hooks and for those in a project's settings, which take over from each other when a folder joins or leaves.
+     * What was saved, what was said while nothing was (unsaved.mjs) and what the person was told: one folder for the
+     * plugin's own hooks and for those in a project's settings, which take over from each other when a folder joins or leaves.
      */
     recordsDir: dataDirOf({ ...env, CLAUDE_PLUGIN_DATA: undefined }, host),
     foreground: env.MIRABASE_HOOK_FOREGROUND === "1",
@@ -246,32 +247,19 @@ function codexMessage(row) {
 
 /**
  * The messages of a transcript, oldest first. The file's format is not a documented contract, so every
- * field is optional here: a line that does not look like a user or assistant message is skipped. `from` leaves out the
- * lines before it.
+ * field is optional here: a line that does not look like a user or assistant message is skipped. `copyId` names the
+ * line in every copy of the conversation (unsaved.mjs).
  */
-export function transcriptMessages(path, from = 0) {
-  let raw;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return [];
-  }
+export function transcriptMessages(path) {
   const messages = [];
-  for (const [at, line] of raw.split("\n").entries()) {
-    if (at < from || line.trim() === "") continue;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (row === null || typeof row !== "object") continue;
+  for (const { at, row, id: copyId, line } of transcriptLines(path)) {
     const codex = codexMessage(row);
     if (codex !== undefined) {
       const content = said(codex.text);
       if (content !== "") {
         messages.push({
           id: `codex-${createHash("sha256").update(line).digest("hex").slice(0, 16)}`,
+          copyId,
           role: codex.role,
           content,
           ...(typeof row.timestamp === "string" && !Number.isNaN(Date.parse(row.timestamp)) ? { timestamp: new Date(row.timestamp).toISOString() } : {}),
@@ -291,6 +279,7 @@ export function transcriptMessages(path, from = 0) {
     if (content === "") continue;
     messages.push({
       id: typeof row.uuid === "string" ? row.uuid : `line-${at}`,
+      copyId,
       role: row.type,
       content,
       ...(typeof row.timestamp === "string" && !Number.isNaN(Date.parse(row.timestamp)) ? { timestamp: new Date(row.timestamp).toISOString() } : {}),
@@ -498,6 +487,9 @@ function keyNotes(config, state) {
   ];
 }
 
+/** Whether session start says that this conversation is not saved. A server that gave no answer is asked again at each save. */
+const toldUnsaved = (state, place) => (state.state === "connected" ? !state.canWrite || savesNothing(place) : state.state === "refused" || state.state === "unexpected");
+
 /** The API takes an id or `ext:<external id>`. With a name nothing but the conversation finds its way. */
 const byNameNote = (place) => (place.byName === undefined ? undefined : `Mirabase plugin: MIRABASE_SPACE is not the id of ${place.name}, so nothing was read from it. Fix: set MIRABASE_SPACE=${team.oneLine(place.byName, 80)} ${RESTART}. Tell the user once.`);
 
@@ -507,6 +499,7 @@ const byNameNote = (place) => (place.byName === undefined ? undefined : `Mirabas
  * No key: one line saying the plugin is not set up, without asking the service anything.
  */
 export async function sessionStartText(config, cwd = "", sessionId = "") {
+  config.unsaved = true;
   if (config.apiKey === "") {
     config.shown = noticeForUser(config);
     return noKeyNote(config);
@@ -525,8 +518,8 @@ export async function sessionStartText(config, cwd = "", sessionId = "") {
   rememberConnection(config, sessionId, state);
   const remembered = memory.ok && typeof memory.value === "string" ? team.memoryText(memory.value) : "";
   const changes = activity.ok ? activityLines(activity.value, state.who?.principal?.id) : [];
+  config.unsaved = toldUnsaved(state, place);
   if (state.state !== "connected") return connectionNote(config, state);
-  rememberPlace(config, sessionId, place);
   config.shown = noticeForUser(config, place, state);
   const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), byNameNote(place), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   const list = spaceListBlock(config, place, cwd);
@@ -564,7 +557,7 @@ function rememberConnection(config, sessionId, state) {
     if (state.state === "refused" || state.state === "unexpected") {
       mkdirSync(join(config.dataDir, "refused"), { recursive: true });
       writeFileSync(path, JSON.stringify({ state: state.state, status: state.status, at: new Date().toISOString() }));
-    } else if (state.state === "connected" && existsSync(path)) {
+    } else if (existsSync(path)) {
       unlinkSync(path);
     }
   } catch {
@@ -574,7 +567,7 @@ function rememberConnection(config, sessionId, state) {
 
 /** Removes the small records of sessions that ended long ago, so the folders do not grow with every session. */
 function forgetOldRefusals(config) {
-  for (const folder of ["refused", "shared", "news"].map((name) => join(config.dataDir, name))) {
+  for (const folder of ["refused", "news"].map((name) => join(config.dataDir, name))) {
     try {
       for (const name of readdirSync(folder)) {
         const path = join(folder, name);
@@ -583,33 +576,6 @@ function forgetOldRefusals(config) {
     } catch {
       // No folder yet, or a record another hook removed first.
     }
-  }
-}
-
-const sharedFile = (config, sessionId) => join(config.dataDir, "shared", `${safeName(sessionId)}.json`);
-
-/**
- * Keeps that this session's conversation is not saved, as the agent and the person were told, because others can read the
- * Space or nothing can be saved there. Whether it may be saved is asked again before every save (see upload).
- */
-function rememberPlace(config, sessionId, place) {
-  if (!sessionId) return;
-  try {
-    if (config.capture && place.save === undefined && !place.countLater) {
-      mkdirSync(join(config.dataDir, "shared"), { recursive: true });
-      writeFileSync(sharedFile(config, sessionId), JSON.stringify({ space: config.space, mode: config.captureMode, at: new Date().toISOString() }));
-    } else if (existsSync(sharedFile(config, sessionId))) unlinkSync(sharedFile(config, sessionId));
-  } catch {
-    // Without the record the save asks again and comes to the same answer.
-  }
-}
-
-/** Whether that was said to this session, with the same MIRABASE_CAPTURE as now. */
-function sharedInSession(config, sessionId) {
-  try {
-    return Boolean(sessionId) && (JSON.parse(readFileSync(sharedFile(config, sessionId), "utf8")).mode ?? "auto") === config.captureMode;
-  } catch {
-    return false;
   }
 }
 
@@ -664,13 +630,14 @@ function readCursor(config, sessionId, messages) {
 }
 
 /**
- * The messages not saved yet: everything after the last one that was. An unknown cursor means start over.
+ * The messages not saved yet: everything after the last one that was, without those in `left`, which were said while
+ * nothing was being saved. An unknown cursor means start over.
  * A stretch with no reply in it is not a conversation yet (the user quit first, or every reply was an error),
  * so it waits: nothing is pending until the assistant has said something.
  */
-export function pendingMessages(messages, lastId) {
+export function pendingMessages(messages, lastId, left = new Set()) {
   const index = lastId === undefined ? -1 : messages.findIndex((message) => message.id === lastId);
-  const pending = messages.slice(index + 1);
+  const pending = messages.slice(index + 1).filter((message) => !left.has(message.copyId));
   return pending.some((message) => message.role === "assistant") ? pending : [];
 }
 
@@ -722,7 +689,7 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
     // One id for the conversation in every part, so the parts are listed and retrieved together (`session_id`).
     const conversation = cursor?.conversation ?? sessionId;
     let parts = cursor?.parts ?? 0;
-    const pending = batches(pendingMessages(transcriptMessages(transcriptPath, offUntil(config, transcriptPath)), cursor?.lastId));
+    const pending = batches(pendingMessages(messages, cursor?.lastId, leftOut(config, transcriptPath)));
     // Asked before every save, not only at session start: a member may have joined the Space since.
     let target;
     if (pending.length > 0) {
@@ -770,97 +737,18 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
   return { saved };
 }
 
-const offFolder = (config) => join(config.recordsDir, "off");
-/** Longer than Claude Code keeps a transcript by default, so a session that is still there finds its mark. */
-const OFF_KEPT_MS = 60 * 24 * 3_600_000;
-
-/** What names a line of a transcript also in the copy that a resumed or forked session gets: its uuid, or its text. */
-function lineMark(line) {
+const savedAt = (path) => {
   try {
-    const { uuid } = JSON.parse(line);
-    if (typeof uuid === "string") return uuid;
+    return Date.parse(JSON.parse(readFileSync(path, "utf8")).saved_at) || 0;
   } catch {
-    // Not JSON: the text names it.
+    return -1;
   }
-  return createHash("sha256").update(line).digest("hex");
-}
-
-function transcriptLines(path) {
-  try {
-    return readFileSync(path, "utf8").split("\n");
-  } catch {
-    return [];
-  }
-}
+};
 
 /**
- * The sessions in which nothing was saved, as `{ session, mark, state, mode }`: the last line of the transcript then,
- * whether saving is still off (`open`, or `turn` while a turn runs), and MIRABASE_CAPTURE. Who sets it to `on` after
- * "not saved: others can read this Space" asks for that conversation: such a record does not count then.
+ * Moves what an earlier version kept in the plugin's own folder about saved sessions to where all hooks look. It could
+ * keep the same session in both; every save goes to the end of the transcript, so the later one is further along.
  */
-function offRecords(config) {
-  let names;
-  try {
-    names = readdirSync(offFolder(config));
-  } catch {
-    return [];
-  }
-  return names.flatMap((name) => {
-    try {
-      const record = JSON.parse(readFileSync(join(offFolder(config), name), "utf8"));
-      return record.mode === "auto" && config.captureMode === "on" ? [] : [{ ...record, session: name.slice(0, -".json".length) }];
-    } catch {
-      return [];
-    }
-  });
-}
-
-/**
- * Keeps what was said while nothing is saved out of later saves and handoffs. While saving is off, or the person was
- * told that this conversation is not saved, each hook records that and how far the transcript went. The first hook after
- * that passes over what the transcript holds by then: a session that was killed during a turn did not say how far it
- * went. A fork finds the record of the session it comes from.
- */
-function followOff(config, event, { sessionId, transcriptPath }) {
-  if (!sessionId) return;
-  const records = offRecords(config);
-  const own = records.find((r) => r.session === safeName(sessionId));
-  const silent = !config.capture || sharedInSession(config, sessionId);
-  const open = (own === undefined ? records : [own]).filter((r) => r.state !== undefined);
-  if (!silent && open.length === 0) return;
-  const lines = transcriptLines(transcriptPath).filter((line) => line.trim() !== "");
-  const end = lines.findLast((line) => line.includes('"uuid"')) ?? lines.at(-1);
-  const last = end === undefined ? undefined : lineMark(end);
-  const starting = event === "session-start" || event === "user-prompt";
-  let record;
-  if (silent) {
-    const state = event === "user-prompt" ? "turn" : ["stop", "session-end"].includes(event) ? "open" : own?.state ?? "open";
-    // At a start the transcript can still be another session's part, copied for a fork.
-    record = { mark: starting ? own?.mark : last ?? own?.mark, state, mode: own !== undefined && own.mode !== "auto" ? own.mode : config.captureMode };
-  } else {
-    const from = own ?? open.find((r) => lines.some((line) => line.includes(JSON.stringify(r.session)) || (r.mark !== undefined && line.includes(r.mark))));
-    if (from === undefined || last === undefined) return;
-    record = { mark: starting || from.state === "turn" || from.mark === undefined ? last : from.mark, mode: from.mode };
-  }
-  try {
-    mkdirSync(offFolder(config), { recursive: true, mode: 0o700 });
-    for (const name of readdirSync(offFolder(config))) {
-      const file = join(offFolder(config), name);
-      if (Date.now() - statSync(file).mtimeMs > OFF_KEPT_MS) unlinkSync(file);
-    }
-    writeFileSync(join(offFolder(config), `${safeName(sessionId)}.json`), JSON.stringify(record), { mode: 0o600 });
-  } catch {
-    // Nowhere to keep it.
-  }
-}
-
-/** The line of a transcript where what was said while nothing was saved ends; 0 when that never was. */
-function offUntil(config, transcriptPath) {
-  const marks = new Set(offRecords(config).map((r) => r.mark).filter(Boolean));
-  return transcriptPath && marks.size > 0 ? transcriptLines(transcriptPath).findLastIndex((line) => line.trim() !== "" && marks.has(lineMark(line))) + 1 : 0;
-}
-
-/** Moves what an earlier version kept in the plugin's own folder about saved sessions to where all hooks look. */
 function bringRecords(config) {
   const from = join(config.dataDir, "sessions");
   const to = join(config.recordsDir, "sessions");
@@ -868,7 +756,7 @@ function bringRecords(config) {
   try {
     mkdirSync(to, { recursive: true });
     for (const name of readdirSync(from)) {
-      if (name.endsWith(".json") && !existsSync(join(to, name))) copyFileSync(join(from, name), join(to, name));
+      if (name.endsWith(".json") && savedAt(join(from, name)) > savedAt(join(to, name))) copyFileSync(join(from, name), join(to, name));
       unlinkSync(join(from, name));
     }
     rmdirSync(from);
@@ -878,10 +766,10 @@ function bringRecords(config) {
 }
 
 /** Whether a hook should save now. Stop waits for a stretch of conversation; the other two take what there is. */
-export function shouldSave(config, event, { sessionId, transcriptPath }) {
-  if (config.apiKey === "" || !config.capture || config.apiProblem !== undefined || !sessionId || !transcriptPath || refusedInSession(config, sessionId) || sharedInSession(config, sessionId)) return false;
+export function shouldSave(config, event, { sessionId, transcriptPath, left }) {
+  if (config.apiKey === "" || config.silent || !config.capture || config.apiProblem !== undefined || !sessionId || !transcriptPath || refusedInSession(config, sessionId)) return false;
   const messages = transcriptMessages(transcriptPath);
-  const pending = pendingMessages(transcriptMessages(transcriptPath, offUntil(config, transcriptPath)), readCursor(config, sessionId, messages)?.lastId).length;
+  const pending = pendingMessages(messages, readCursor(config, sessionId, messages)?.lastId, left).length;
   return event === "stop" ? pending >= config.every : pending > 0;
 }
 
@@ -1067,6 +955,7 @@ function teamKeyNote(config) {
  * last the line that names the session. With nothing changed two starts are the same but for that line. The connection check and the team reads run at the same time.
  */
 export async function teamSessionStartText(config, cwd, sessionId) {
+  config.unsaved = true;
   if (config.apiKey === "") return teamKeyNote(config);
   if (config.apiProblem !== undefined) return connectionNote(config, { state: "unreachable" });
   const checked = connection(config);
@@ -1076,8 +965,8 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   const [state, start, place] = await Promise.all([checked, read, placeOf(config), startNews(config, sessionId, checked.then((c) => c.who))]);
   forgetOldRefusals(config);
   rememberConnection(config, sessionId, state);
+  config.unsaved = toldUnsaved(state, place);
   if (state.state !== "connected") return connectionNote(config, state);
-  rememberPlace(config, sessionId, place);
   // Nobody else is in a person's own Space: there is nobody to warn about an edit.
   const sid = sessionId || "nosession";
   const alone = config.team.person !== undefined && place.readers === 1;
@@ -1122,8 +1011,8 @@ function answer(host, eventName, text, shown = "") {
 async function promptText(config, input, sessionId) {
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
   const sid = sessionId || "nosession";
-  // The task is kept (masked, on this machine) for the handoff, unless saving is turned off.
-  if (config.team && prompt !== "" && config.capture && !refusedInSession(config, sessionId)) {
+  // The task is kept (masked, on this machine) for the handoff, unless nothing is being saved.
+  if (config.team && prompt !== "" && config.capture && !config.silent && !refusedInSession(config, sessionId)) {
     try {
       team.rememberTask(config, sid, taskPromptText(prompt));
     } catch {
@@ -1159,12 +1048,10 @@ async function firstPromptPack(config, prompt, sid, late) {
 }
 
 /** The last thing the assistant said: from the hook input when the host gives it, else from the transcript. */
-function lastReply(input, transcriptPath, from) {
+function lastReply(input, transcriptPath, left) {
   if (typeof input.last_assistant_message === "string" && input.last_assistant_message.trim() !== "") return input.last_assistant_message;
   if (!transcriptPath) return "";
-  const messages = transcriptMessages(transcriptPath, from);
-  for (let i = messages.length - 1; i >= 0; i -= 1) if (messages[i].role === "assistant") return messages[i].content;
-  return "";
+  return transcriptMessages(transcriptPath).findLast((message) => message.role === "assistant" && !left.has(message.copyId))?.content ?? "";
 }
 
 /**
@@ -1175,11 +1062,11 @@ async function teamClose(config, event, input, session) {
   if (config.apiKey === "" || config.apiProblem !== undefined || refusedInSession(config, session.sessionId)) return "";
   const sid = session.sessionId || "nosession";
   if (event === "session-end") team.noteEnded(config, sid);
-  // With saving turned off nothing that was said is kept, here or in the Space.
-  const from = config.capture ? offUntil(config, session.transcriptPath) : 0;
-  const reply = config.capture ? lastReply(input, session.transcriptPath, from) : "";
+  // While nothing is being saved, nothing that was said is kept, here or in the Space.
+  const keep = config.capture && !config.silent;
+  const reply = keep ? lastReply(input, session.transcriptPath, session.left) : "";
   if (reply !== "") team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), lastMessage: redactSecrets(reply.slice(-4_000)) });
-  const planItems = config.capture ? team.planOpenItems(session.transcriptPath, from) : undefined;
+  const planItems = keep ? team.planOpenItems(session.transcriptPath, new Set(transcriptLines(session.transcriptPath).filter((line) => session.left.has(line.id)).map((line) => line.at))) : undefined;
   if (planItems !== undefined) team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), planItems });
   // While the server does not answer, a turn does not wait for it: what is kept here goes with a later stop, or the end.
   if (event !== "session-end" && (serverDown(config, sid) || team.loadState(config, sid).unreachableUntil > Date.now())) return "";
@@ -1232,7 +1119,8 @@ async function main(event, args, preset) {
   }
   if (event === "experience-upload") {
     const session = { sessionId: process.env.MIRABASE_HOOK_SESSION ?? "", transcriptPath: process.env.MIRABASE_HOOK_TRANSCRIPT ?? "", cwd: process.env.MIRABASE_HOOK_CWD ?? "" };
-    await sendSessionTask(withTeam(config, session.cwd, host), session);
+    config = withTeam(config, session.cwd, host);
+    await sendSessionTask(config, { ...session, left: followSaving(config, session) ? undefined : leftOut(config, session.transcriptPath) });
     return;
   }
   if (event === "team-release") {
@@ -1295,14 +1183,14 @@ async function main(event, args, preset) {
   };
   if (event === "session-start") {
     const text = config.team ? await teamSessionStartText(config, session.cwd, session.sessionId) : await sessionStartText(config, session.cwd, session.sessionId);
+    followSaving(config, session, config.unsaved || !config.capture);
     const suggested = config.team || found?.untrusted ? undefined : openSuggestion(where);
     answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime ? TOOLS_NEXT_TIME : "", config.team ? team.ownServerNote(where) : ""].filter(Boolean).join("\n"), config.shown);
-    followOff(config, event, session);
     await tidyLeases(config, session);
     return;
   }
   if (event === "user-prompt") {
-    followOff(config, event, session);
+    config.silent = followSaving(config, session);
     answer(host, "UserPromptSubmit", await promptText(config, input, session.sessionId));
     return;
   }
@@ -1329,7 +1217,8 @@ async function main(event, args, preset) {
     return;
   }
   if (!["stop", "pre-compact", "session-end"].includes(event)) return;
-  followOff(config, event, session);
+  config.silent = followSaving(config, session);
+  session.left = config.silent ? new Set() : leftOut(config, session.transcriptPath);
   let report = "";
   try {
     if (config.team) {
@@ -1342,7 +1231,11 @@ async function main(event, args, preset) {
       forgetNews(config, session.sessionId);
       if (!config.team) team.forgetSession(config, session.sessionId);
     }
-    if (event === "stop" && report === "") report = untoldNotice(config, session.sessionId);
+    if (event === "stop" && report === "") {
+      report = untoldNotice(config, session.sessionId);
+      // The person now knows that the key was refused, and nothing more is saved in this session.
+      if (/ could not save this /u.test(report) && refusedInSession(config, session.sessionId)) followSaving(config, session, true);
+    }
     if (event === "stop") await startTaskCapture(config, session);
     if (!shouldSave(config, event, session)) return;
     if (config.foreground) {

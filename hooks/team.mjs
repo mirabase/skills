@@ -228,7 +228,7 @@ export const isJoined = (record) => record !== null && typeof record === "object
  * at the same moment (an orchestrator that opens five worktrees, a session with six subagents), and without this the
  * last one to write undoes the others. It waits half a second at most, then goes ahead: a hook never hangs on a lock.
  */
-function whileLocked(file, change) {
+export function whileLocked(file, change) {
   const lock = `${file}.lock`;
   const until = Date.now() + LOCK_WAIT_MS;
   let mine = false;
@@ -902,7 +902,7 @@ function privateDir(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-function writeAtomic(file, value) {
+export function writeAtomic(file, value) {
   privateDir(dirname(file));
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
@@ -1220,9 +1220,9 @@ function planOfRow(row) {
  * The open items of the session's last plan: the last TodoWrite (Claude Code) or update_plan (Codex) call in the
  * transcript, without the steps marked completed; masked and cut. `undefined` when the session made no plan, `[]` when
  * every step of its last plan was done. The transcript format is not a documented contract: a row of another shape is
- * skipped. `from` leaves out the lines before it.
+ * skipped. `left` holds the numbers of the lines to leave out.
  */
-export function planOpenItems(transcriptPath, from = 0) {
+export function planOpenItems(transcriptPath, left = new Set()) {
   if (!transcriptPath) return undefined;
   let raw;
   try {
@@ -1231,9 +1231,9 @@ export function planOpenItems(transcriptPath, from = 0) {
     return undefined;
   }
   let plan;
-  for (const line of raw.split("\n").slice(from)) {
+  for (const [at, line] of raw.split("\n").entries()) {
     // Only rows that can hold a plan are parsed.
-    if (!line.includes("TodoWrite") && !line.includes("update_plan")) continue;
+    if (left.has(at) || (!line.includes("TodoWrite") && !line.includes("update_plan"))) continue;
     let row;
     try {
       row = JSON.parse(line);
@@ -1345,8 +1345,8 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
     // What was asked and answered can be private, whichever folder it was said in: where anybody else can read the Space,
     // the note names the files edited and what is uncommitted, and nothing that was said, for a person and for a role.
     // Asked again before each such write, because somebody may have joined since; unknown readers count as others.
-    // With saving turned off nothing that was said leaves this computer, whoever can read the Space.
-    const filesOnly = !(config.capture && state.private && (await onlyReader(config)));
+    // While nothing is being saved, nothing that was said leaves this computer, whoever can read the Space.
+    const filesOnly = !(config.capture && !config.silent && state.private && (await onlyReader(config)));
     const edited = Object.keys(state.touched).length > 0;
     // A session that changed no file leaves no note for the others.
     if (filesOnly && saved.path === undefined && !edited && Object.keys(state.leases).length === 0) return { skipped: true, status: 0, conflicts: 0 };

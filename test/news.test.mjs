@@ -3,6 +3,7 @@
 // MIRABASE_SPACE set. The hooks run as Claude Code runs them, against the fake API. Nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -255,7 +256,7 @@ test("the first prompt gets context when the Space is named, once; never without
 
 const transcript = (words) => {
   const path = join(work, "t.jsonl");
-  writeFileSync(path, [["user", "u1", words], ["assistant", "a1", "Noted."]].map(([role, uuid, content]) => JSON.stringify({ type: role, uuid, message: { role, content: role === "user" ? content : [{ type: "text", text: content }] } })).join("\n") + "\n");
+  writeFileSync(path, [["user", randomUUID(), words], ["assistant", randomUUID(), "Noted."]].map(([role, uuid, content]) => JSON.stringify({ type: role, uuid, message: { role, content: role === "user" ? content : [{ type: "text", text: content }] } })).join("\n") + "\n");
   return path;
 };
 const saved = (words) => fake.ingested.filter((i) => i.text.includes(words)).map((i) => i.space);

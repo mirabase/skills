@@ -426,11 +426,11 @@ function captured(config, sessionId) {
   }
 }
 
-/** Whether the last prompt of the session is a task to send now: consented, used tools, not sent yet. */
-export function pendingTask(config, { sessionId, transcriptPath, cwd }, strip) {
+/** Whether the last prompt of the session is a task to send now: consented, used tools, not sent yet, not in `left` (unsaved.mjs). */
+export function pendingTask(config, { sessionId, transcriptPath, cwd, left }, strip) {
   if (!sessionId || !transcriptPath || !captureAllowed(config, cwd)) return undefined;
   const task = lastTask(transcriptPath, strip);
-  if (task === undefined || task.calls.length === 0 || captured(config, sessionId) === task.promptId) return undefined;
+  if (task === undefined || task.calls.length === 0 || captured(config, sessionId) === task.promptId || left?.has(task.promptId)) return undefined;
   return task;
 }
 

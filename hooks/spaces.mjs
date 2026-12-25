@@ -114,6 +114,9 @@ export async function placeOf(config) {
 /** Why nothing can be saved into the session's Space, as the end of a sentence. */
 export const blockedWhy = (place) => (place.blocked === "viewer" ? `the key can only read ${place.name}` : `the key cannot access the Space ${place.name}`);
 
+/** Whether the session is told that its conversation is not saved. A count that may still come is asked again before each save. */
+export const savesNothing = (place) => place.save === undefined && (place.blocked !== undefined || !place.countLater);
+
 /** Where the conversation goes, in one line, for the session start. */
 export function captureLine(config, place) {
   const own = "Do not send it with mira.conversation.ingest.";
@@ -122,11 +125,9 @@ export function captureLine(config, place) {
   if (place.unchosen) return `Mirabase plugin: this conversation is not saved, because no Space is chosen. ${own}`;
   if (place.save === undefined) {
     if (place.blocked !== undefined) return `Mirabase plugin: this conversation is not saved: ${blockedWhy(place)}. ${own}`;
-    const anyway = `${own} MIRABASE_CAPTURE=on saves it there anyway.`;
-    // Asked again before each save, so this is not "not saved".
-    if (place.countLater) return `Mirabase plugin: could not check who can read ${place.name} right now, so this conversation is saved only if a later check shows that nobody else can. ${anyway}`;
+    if (!savesNothing(place)) return `Mirabase plugin: could not check who can read ${place.name} right now, so this conversation is saved only if a later check shows that nobody else can. ${own} MIRABASE_CAPTURE=on saves it there anyway.`;
     const why = place.readers === undefined ? `could not check who can read ${place.name}` : `${place.name} is shared by ${place.readers} members`;
-    return `Mirabase plugin: this conversation is not saved: ${why}. ${anyway}`;
+    return `Mirabase plugin: this conversation is not saved: ${why}. ${own} If you set MIRABASE_CAPTURE=on and restart, anything said after that is saved there.`;
   }
   const readers = place.save.readers === 1 ? "only you" : place.save.readers === undefined ? "everyone in that Space" : `${place.save.readers} members`;
   return `Mirabase plugin: this conversation is saved to ${place.save.name} (${readers} can read it) while you work, and when it is compacted or ends. ${own}`;
