@@ -133,6 +133,53 @@ test("a transcript yields only what was said, and tolerates lines it does not kn
   assert.deepEqual(pendingMessages(messages.slice(0, 1), undefined), []);
 });
 
+/** As Claude Code 2.1.317 writes a message that was sent while it was working. */
+const queued = (uuid, prompt, extra = {}) => line({ type: "attachment", uuid, timestamp: "2026-11-12T08:00:03.000Z", attachment: { type: "queued_command", prompt, commandMode: "prompt", origin: { kind: "human" }, humanTurn: true, ...extra } });
+
+test("what is typed while Claude is working, and after a custom command, is said by the user", () => {
+  const command = (name, args) => `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>${args === undefined ? "" : `\n<command-args>${args}</command-args>`}`;
+  const path = transcript(
+    user("u1", "Run it."),
+    queued("q1", "Also this."),
+    queued("q2", [{ type: "text", text: "And this picture." }, { type: "image", source: {} }]),
+    // Without an origin: a message that came in through the SDK.
+    queued("q3", "And this.", { origin: undefined, humanTurn: undefined }),
+    queued("q4", "a background task ended", { commandMode: "task-notification", origin: { kind: "task-notification" } }),
+    queued("q5", "from another agent", { origin: { kind: "peer" } }),
+    queued("q6", "a note of the harness", { isMeta: true }),
+    queued("q7", "ls", { commandMode: "bash" }),
+    user("c1", command("ask", "when is <b>launch</b>?\nand who owns it")),
+    user("c1-text", [{ type: "text", text: "EXPANDED when is launch?" }], { isMeta: true }),
+    user("c2", command("ask")),
+    user("c3", "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>opus</command-args>"),
+    user("c3-out", "<local-command-stdout>Set model to opus</local-command-stdout>"),
+    assistant("a1", [{ type: "text", text: "Done." }]),
+  );
+  assert.deepEqual(transcriptMessages(path).map(({ id, role, content }) => [id, role, content]), [
+    ["u1", "user", "Run it."],
+    ["q1", "user", "Also this."],
+    ["q2", "user", "And this picture."],
+    ["q3", "user", "And this."],
+    ["c1", "user", "/ask when is <b>launch</b>?\nand who owns it"],
+    ["a1", "assistant", "Done."],
+  ]);
+});
+
+test("a command typed with ! and its output are not saved, and saving goes on after one that an earlier version saved", async () => {
+  accept();
+  const shell = [user("b1", "<bash-input>cat notes.txt</bash-input>"), user("b2", "<bash-stdout>FILE CONTENT</bash-stdout><bash-stderr>WARNING</bash-stderr><bash-exit-code>0</bash-exit-code>")];
+  const path = transcript(user("u1", "one"), assistant("a1", "answer one"), ...shell);
+  await run("session-end", { session_id: "shell", transcript_path: path });
+  assert.deepEqual(JSON.parse(ingested()[0].body).messages.map((message) => message.content), ["one", "answer one"]);
+  // An earlier version saved the output as the last message.
+  requests = [];
+  mkdirSync(join(work, ".mirabase", "claude-code", "sessions"), { recursive: true });
+  writeFileSync(join(work, ".mirabase", "claude-code", "sessions", "shell.json"), JSON.stringify({ last_id: "b2", saved_at: "2026-12-20T10:00:00.000Z" }));
+  appendFileSync(path, user("u2", "two") + assistant("a2", "answer two"));
+  await run("session-end", { session_id: "shell", transcript_path: path });
+  assert.deepEqual(JSON.parse(ingested()[0].body).messages.map((message) => message.content), ["two", "answer two"]);
+});
+
 test("what the IDE or a prompt hook attached to a turn is not saved with the conversation", () => {
   const selected = "export const LICENCE_KEY = \"file contents the user only selected\";";
   const path = transcript(

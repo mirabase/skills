@@ -224,6 +224,19 @@ test("session start says task capture is on only where the project opted in", as
   assert.match(afterEnable.stdout, /task capture is on for this project/u);
 });
 
+test("a message typed while Claude is working belongs to the task it was working on", async () => {
+  await run(["experience", "enable"]);
+  await stop(transcript(
+    user("u1", "Fix the parser", "2026-11-30T08:10:00.000Z"),
+    assistant("a1", [use("t1", "Bash", { command: "pnpm test" })], "2026-11-30T08:10:05.000Z"),
+    line({ type: "attachment", uuid: "q1", timestamp: "2026-11-30T08:10:06.000Z", attachment: { type: "queued_command", prompt: "and the lexer", commandMode: "prompt", origin: { kind: "human" } } }),
+    user("r1", [result("t1", TOOL_OUTPUT)], "2026-11-30T08:10:07.000Z"),
+  ));
+  const { trace } = JSON.parse(taskRequests()[0].body);
+  assert.equal(trace.prompt, "Fix the parser\n\nand the lexer");
+  assert.equal(trace.tool_calls.length, 1);
+});
+
 /** Absolute paths, a home path and file contents in every place the first version let through. */
 const ELSEWHERE = "/Volumes/Clients/acme-corp";
 function leakyTask() {

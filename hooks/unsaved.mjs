@@ -12,6 +12,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
+import { userRow } from "./experience.mjs";
 import { whileLocked, writeAtomic } from "./team.mjs";
 
 /** Longer than Claude Code keeps a transcript by default. Counted from the last time a transcript had one of the lines. */
@@ -38,6 +39,7 @@ function linesOf(text, last = []) {
       continue;
     }
     if (row === null || typeof row !== "object") continue;
+    row = userRow(row);
     if (typeof row.uuid === "string") {
       lines.push({ at, row, id: row.uuid });
       continue;
@@ -132,9 +134,8 @@ export function followSaving(config, { sessionId, transcriptPath }, told) {
       const now = Math.floor(performance.timeOrigin);
       if (transcriptPath && transcriptPath !== record.transcript) Object.assign(record, { transcript: transcriptPath, read: 0, last: [] });
       if (silent && !open) {
-        record.times.push([told === undefined ? time?.[1] ?? 0 : now, null]);
-        // Saving is off and no session start said so: everything since the last one that did counts.
-        if (told === undefined) Object.assign(record, { read: 0, last: [] });
+        // Also when no session start said so: saving was turned off in the settings, and this is the first hook to see it.
+        record.times.push([now, null]);
       } else if (!silent && open) time[1] = now;
       catchUp(record);
       writeAtomic(file, record);
@@ -146,17 +147,40 @@ export function followSaving(config, { sessionId, transcriptPath }, told) {
   return silent;
 }
 
+/** What a session start says when nothing is saved, in 0.11.8 too. */
+const SAYS_UNSAVED = /^Mirabase (?:plugin|team): .*(?:this conversation is not (?:being )?saved|saving conversations is turned off|nothing is saved)/mu;
+
+/**
+ * The lines that followed when a session start of 0.11.8 told the agent that nothing is saved, up to the next notice.
+ * That version kept no record of it, but Claude Code keeps the notice in the transcript. It keeps the same notice only
+ * once, so nothing can be told from one that falls into `times`, the times on record. Text from the Space does not count.
+ */
+function saidUnsaved(lines, times) {
+  const ids = [];
+  let silent = false;
+  for (const { row, id } of lines) {
+    const kept = row.type === "attachment" ? row.attachment : undefined;
+    const text = kept?.hookEvent === "SessionStart" ? [kept.content].flat().join("\n").split("<mirabase-space-content>")[0] : "";
+    const at = Date.parse(row.timestamp);
+    if (/^Mirabase (?:plugin|team): /mu.test(text)) silent = SAYS_UNSAVED.test(text) && !times.some(([from, to]) => at >= from && at < (to ?? Infinity));
+    else if (silent) ids.push(id);
+  }
+  return ids;
+}
+
 /** The ids of the lines of this transcript that were said while nothing was being saved, in whichever session. */
 export function leftOut(config, transcriptPath) {
+  const lines = transcriptLines(transcriptPath);
   const left = new Set();
-  let names;
+  const here = new Set(lines.map((line) => line.id));
+  if (here.size === 0) return left;
+  let names = [];
   try {
     names = readdirSync(folderOf(config)).filter((name) => name.endsWith(".json"));
   } catch {
-    return left;
+    // No record yet.
   }
-  const here = new Set(transcriptLines(transcriptPath).map((line) => line.id));
-  if (here.size === 0) return left;
+  const times = [];
   for (const name of names) {
     const file = join(folderOf(config), name);
     try {
@@ -170,6 +194,7 @@ export function leftOut(config, transcriptPath) {
           writeAtomic(file, record);
         });
       }
+      times.push(...record.times);
       const found = record.ids.filter((id) => here.has(id));
       for (const id of found) left.add(id);
       if (found.length > 0 && Date.now() - statSync(file).mtimeMs > DAY_MS) utimesSync(file, new Date(), new Date());
@@ -177,5 +202,6 @@ export function leftOut(config, transcriptPath) {
       // Removed meanwhile.
     }
   }
+  for (const id of saidUnsaved(lines, times)) left.add(id);
   return left;
 }

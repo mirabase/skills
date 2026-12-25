@@ -230,6 +230,16 @@ function resultText(content) {
 }
 
 /**
+ * A message typed while Claude is working is an attachment in the transcript: here it is the user line it would have
+ * been. What came from elsewhere (a background task, another agent) names another origin. Any other row stays as it is.
+ */
+export function userRow(row) {
+  const sent = row.type === "attachment" ? row.attachment : undefined;
+  if (sent?.type !== "queued_command" || sent.commandMode !== "prompt" || sent.isMeta === true || (sent.origin?.kind ?? "human") !== "human") return row;
+  return { ...row, type: "user", message: { role: "user", content: sent.prompt } };
+}
+
+/**
  * A user line that a person typed. Not typed: sub-agent and meta lines, the summary Claude Code writes in the user's
  * place when it compacts a conversation (it holds assistant text and excerpts of files), and the note it leaves when a
  * request is interrupted.
@@ -242,7 +252,8 @@ function typedPrompt(row, strip) {
 }
 
 /**
- * The last task of a transcript: the last prompt a person typed, and every tool call after it with whether it failed.
+ * The last task of a transcript: the last prompt a person typed, with what they added while Claude was working on it
+ * (`ids` are the lines of both), and every tool call after it with whether it failed.
  * Only the leading `Exit code N` of a failed shell result is read, to get the exit code; the rest of any tool output is
  * not kept. Sidechain (sub-agent) lines are skipped. The format is not a documented contract: unknown lines are
  * skipped.
@@ -259,19 +270,25 @@ export function lastTask(path, strip) {
     if (line.trim() === "") continue;
     try {
       const row = JSON.parse(line);
-      if (row !== null && typeof row === "object" && !Array.isArray(row)) rows.push(row);
+      if (row !== null && typeof row === "object" && !Array.isArray(row)) rows.push(userRow(row));
     } catch {
       // Not ours to understand.
     }
   }
   let start = -1;
   let prompt = "";
+  let ids = [];
   rows.forEach((row, index) => {
     const text = typedPrompt(row, strip);
-    if (text !== "") {
-      start = index;
-      prompt = text;
+    if (text === "") return;
+    if (row.attachment !== undefined && start >= 0) {
+      prompt += `\n\n${text}`;
+      ids.push(row.uuid);
+      return;
     }
+    start = index;
+    prompt = text;
+    ids = [row.uuid];
   });
   if (start < 0) return undefined;
   const calls = [];
@@ -294,6 +311,7 @@ export function lastTask(path, strip) {
   const first = rows[start];
   return {
     promptId: typeof first.uuid === "string" ? first.uuid : `line-${start}`,
+    ids,
     prompt,
     startedAt: typeof first.timestamp === "string" && !Number.isNaN(Date.parse(first.timestamp)) ? first.timestamp : undefined,
     endedAt,
@@ -430,7 +448,7 @@ function captured(config, sessionId) {
 export function pendingTask(config, { sessionId, transcriptPath, cwd, left }, strip) {
   if (!sessionId || !transcriptPath || !captureAllowed(config, cwd)) return undefined;
   const task = lastTask(transcriptPath, strip);
-  if (task === undefined || task.calls.length === 0 || captured(config, sessionId) === task.promptId || left?.has(task.promptId)) return undefined;
+  if (task === undefined || task.calls.length === 0 || captured(config, sessionId) === task.promptId || task.ids.some((id) => left?.has(id))) return undefined;
   return task;
 }
 

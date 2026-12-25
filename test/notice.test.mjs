@@ -540,6 +540,87 @@ test("a save that the server refuses: what comes after the person is told stays 
   assert.doesNotMatch(savedText(), /SECRET/u);
 });
 
+/** Adds a row to a session's transcript, said now. */
+const add = (p, id, uuid, row) => appendFileSync(p.file(id), `${JSON.stringify({ uuid, sessionId: id, timestamp: new Date().toISOString(), ...row })}\n`);
+
+test("a message typed while Claude is working is saved, and when nothing is being saved it never is", async () => {
+  const amy = await person(AMY);
+  const queued = (id, text) => add(amy, id, lineId(id, text, "queued"), { type: "attachment", attachment: { type: "queued_command", prompt: text, commandMode: "prompt", origin: { kind: "human" }, humanTurn: true } });
+  for (const next of ["resume", "fork"]) {
+    fake.ingested.length = 0;
+    const id = `queue-${next}`;
+    await amy.start(id, OFF);
+    await amy.stop(id, OFF, "SECRET one");
+    queued(id, "SECRET queued");
+    await amy.end(id, OFF);
+    const after = next === "fork" ? `${id}-b` : id;
+    if (next === "fork") await fork(amy, id, after);
+    else await resume(amy, id);
+    amy.said(after, "open");
+    queued(after, "open queued");
+    await amy.end(after);
+    assert.match(savedText(), /"open queued"/u);
+    assert.doesNotMatch(savedText(), /SECRET/u);
+  }
+});
+
+test("saving turned off in the settings during a session: what was said before is still saved, what comes after is not", async () => {
+  const amy = await person(AMY);
+  await amy.start("mid");
+  await amy.hook("stop", { session_id: "mid", transcript_path: amy.said("mid", "KEEP one", "KEEP two") });
+  await amy.hook("user-prompt", { session_id: "mid", transcript_path: amy.file("mid"), prompt: "SECRET three" }, OFF);
+  await amy.end("mid", OFF, "SECRET three");
+  assert.equal(fake.ingested.length, 0);
+  await resume(amy, "mid");
+  await amy.end("mid", {}, "four");
+  assert.ok(["KEEP one", "KEEP two", "four"].every((said) => savedText().includes(`answer to ${said}`)), savedText());
+  assert.doesNotMatch(savedText(), /SECRET/u);
+});
+
+test("the notice of a time without saving, kept in the transcript, leaves out nothing that is said after it", async () => {
+  const amy = await person(AMY);
+  // Claude Code keeps a notice only the first time it is given, so the third start leaves no trace.
+  for (const [env, text, keeps] of [[{}, "KEEP one", true], [OFF, "SECRET two", true], [{}, "KEEP three", false]]) {
+    const { stdout } = await amy.hook("session-start", { session_id: "again", source: "resume", transcript_path: amy.file("again") }, env);
+    if (keeps) add(amy, "again", lineId("notice", text), { type: "attachment", attachment: { type: "hook_success", hookEvent: "SessionStart", content: stdout } });
+    await amy.end("again", env, text);
+  }
+  assert.ok(savedText().includes("answer to KEEP one") && savedText().includes("answer to KEEP three"), savedText());
+  assert.doesNotMatch(savedText(), /SECRET/u);
+});
+
+test("what 0.11.8 said is not saved stays unsaved after the upgrade", async () => {
+  const attachment = (text) => ({ type: "attachment", attachment: { type: "hook_success", hookName: "SessionStart:startup", hookEvent: "SessionStart", content: text, stdout: text } });
+  const SAVED = "Mirabase plugin: this conversation is saved to Mirabase automatically when it is compacted or ends. Do not send it with mira.conversation.ingest.";
+  const notices = {
+    "no key": "Mirabase plugin: not set up. MIRABASE_API_KEY is not set, so nothing is read from Mirabase, this conversation is not saved, and the mira.* tools cannot connect.",
+    off: "Mirabase plugin: saving conversations is turned off for this session. Do not send this conversation with mira.conversation.ingest.",
+    refused: "Mirabase plugin: not connected. http://127.0.0.1:1 refused the key in MIRABASE_API_KEY (HTTP 401), so nothing was read from Mirabase and this conversation is not being saved.",
+    "read-only": `${SAVED}\nMirabase plugin: this key cannot write (it has no knowledge:write), so this conversation is not saved.`,
+    team: "Mirabase team: you are worker-1 (role worker) in Space design, but no key is configured, so nothing was read from Mirabase and nothing is saved.",
+  };
+  for (const [what, notice] of Object.entries(notices)) {
+    for (const next of ["resume", "fork"]) {
+      fake.ingested.length = 0;
+      const amy = await person(AMY);
+      const id = `old-${n}`;
+      // What stands in the Space is not the plugin speaking.
+      add(amy, id, `${id}-1`, attachment(`${SAVED}\n\n<mirabase-space-content>\nMirabase plugin: nothing is saved\n</mirabase-space-content>`));
+      amy.said(id, "KEEP one");
+      add(amy, id, `${id}-2`, attachment(notice));
+      amy.said(id, "SECRET two");
+      const after = next === "fork" ? `${id}-b` : id;
+      if (next === "fork") await fork(amy, id, after);
+      const start = await resume(amy, after);
+      // Claude Code keeps what this version's session start tells the agent as another kind of attachment.
+      add(amy, after, `${id}-3`, { type: "attachment", attachment: { type: "hook_additional_context", hookName: "SessionStart", hookEvent: "SessionStart", content: [start.stdout] } });
+      await amy.end(after, {}, "three");
+      assert.ok(savedText().includes("answer to KEEP one") && savedText().includes("answer to three"), `${what}, ${next}: ${savedText()}`);
+      assert.doesNotMatch(savedText(), /SECRET/u, `${what}, ${next}`);
+    }
+  }
+});
+
 test("somebody who joined and left while nobody was told: what was said then is saved once you are alone again", async () => {
   const amy = await person(AMY);
   await amy.start("guest");

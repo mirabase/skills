@@ -205,14 +205,14 @@ export function withoutHarnessBlocks(text, tags = HARNESS_TAGS) {
  * keeps it.
  */
 const ATTACHED_TAGS = ["ide_opened_file", "ide_selection", "ide_diagnostics", "new-diagnostics", "user-prompt-submit-hook"];
-const SAID_TAGS = [...HARNESS_TAGS, ...ATTACHED_TAGS];
+/** A `!` shell command typed at the prompt and what it printed, which is tool output: neither is kept either. */
+const SHELL_TAGS = ["bash-input", "bash-stdout", "bash-stderr", "bash-exit-code", "local-command-caveat"];
+const SAID_TAGS = [...HARNESS_TAGS, ...ATTACHED_TAGS, ...SHELL_TAGS];
+const taskPromptText = (text) => withoutHarnessBlocks(text, SAID_TAGS);
 
-/**
- * For task capture, also what a `!` shell command typed at the prompt printed (its output is tool output, which task
- * capture never sends).
- */
-const TASK_PROMPT_TAGS = [...SAID_TAGS, "bash-input", "bash-stdout", "bash-stderr", "local-command-caveat"];
-const taskPromptText = (text) => withoutHarnessBlocks(text, TASK_PROMPT_TAGS);
+/** A custom command with text after it, as it was typed. Claude Code's own commands (`/model opus`) begin with their name. */
+const CUSTOM_COMMAND = /^<command-message>[^<]*<\/command-message>\s*<command-name>([^<]*)<\/command-name>\s*<command-args>\s*(\S[\s\S]*)<\/command-args>/u;
+const asTyped = (text) => text.replace(CUSTOM_COMMAND, "$1 $2");
 
 /**
  * What a person or the assistant said, as it is saved. A transcript often quotes a key, a token, an `.env` line or a
@@ -275,8 +275,10 @@ export function transcriptMessages(path) {
     if (message === null || typeof message !== "object") continue;
     // What Claude Code itself wrote in the assistant's place ("Not logged in", an API error) was not said by anyone.
     if (row.isApiErrorMessage === true || message.model === "<synthetic>") continue;
-    const content = said(textOf(message.content));
-    if (content === "") continue;
+    const text = textOf(message.content);
+    const content = said(row.type === "user" ? asTyped(text) : text);
+    // An earlier version saved what a `!` command printed: such a line stays, empty, so that saving goes on after it.
+    if (content === "" && !(row.type === "user" && text.startsWith("<bash-"))) continue;
     messages.push({
       id: typeof row.uuid === "string" ? row.uuid : `line-${at}`,
       copyId,
@@ -637,7 +639,7 @@ function readCursor(config, sessionId, messages) {
  */
 export function pendingMessages(messages, lastId, left = new Set()) {
   const index = lastId === undefined ? -1 : messages.findIndex((message) => message.id === lastId);
-  const pending = messages.slice(index + 1).filter((message) => !left.has(message.copyId));
+  const pending = messages.slice(index + 1).filter((message) => message.content !== "" && !left.has(message.copyId));
   return pending.some((message) => message.role === "assistant") ? pending : [];
 }
 
