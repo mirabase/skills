@@ -92,6 +92,22 @@ To check the installation: `claude plugin validate /path/to/skills` checks the m
 
 To connect Claude Code without the plugin (tools only, no skills or hooks), or to connect Cursor, Windsurf, VS Code or Claude Desktop, use the configs in [`integrations/mcp/hosts/`](https://github.com/mirabase/mirabase/tree/main/integrations/mcp/hosts) or its installer. Use the plugin or a plain MCP entry (`claude mcp add â€¦`), not both: two entries with different URLs list every tool twice. Those configs point at Mirabase Cloud and its short tool list; each README says how to point them at a self-hosted server.
 
+### Uninstall
+
+To disconnect one folder from its Space, run `/mirabase:team-leave` in that folder. It removes the entries written by `join` or `assign` and leaves your own settings in those files untouched. Everything in the Space stays there.
+
+To remove everything from this computer, disconnect all folders first, then uninstall the plugin:
+
+```text
+/mirabase:team-leave --all --delete-key
+```
+
+```bash
+claude plugin uninstall mirabase@mirabase
+```
+
+`--delete-key` deletes the key files under `~/.config/mirabase/team/`. Those keys still work until revoked on the server. If you used Codex or hooks in the project's settings, you can delete their session state in `~/.mirabase/`.
+
 ### Other agents that read Agent Skills
 
 The skills are plain folders: a `SKILL.md` whose front matter has only `name` and `description`, plus, for `mirabase-knowledge-base` and `inkos-with-mirabase`, a `scripts/` folder. Nothing in them depends on Claude Code. Copy or link the folders under `skills/` into the host's skills directory (for Claude Code without the plugin, `~/.claude/skills/` or a project's `.claude/skills/`; other hosts document their own location), then add the MCP server: `$MIRABASE_API_URL/mcp` (`https://api.mirabase.io/mcp` on Mirabase Cloud, `http://127.0.0.1:4010/mcp` for a local starter), Streamable HTTP, header `Authorization: Bearer $MIRABASE_API_KEY`. The skills name the `mira.*` tools of `/mcp`, not the six of `/mcp/lean`. Copy `mirabase` together with the skills you pick: the others refer to it.
@@ -106,7 +122,7 @@ The usual way to give Codex these rules is its `AGENTS.md` (if your Codex versio
 
 ## Settings
 
-All through the environment. The key is always required; the address is required for a self-hosted server.
+All through the environment. The key is always required; the address is required for a self-hosted server. `false`, `0` and `no` mean the same as `off`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -137,7 +153,11 @@ The last two lines are optional. In the project folder, once:
 /mirabase:team-join --key-file ~/me.env
 ```
 
-or, from a shell, `node /path/to/skills/bin/mirabase-team.mjs join --key-file ~/me.env`. It checks the key, the Space and one read first; when anything is wrong it stops with an error and changes nothing. Then it copies the key to `~/.config/mirabase/team/<Space>/member.env` (mode 600), writes the same files as `assign` below, the Codex ones too when Codex is installed (`--no-codex` leaves them out), and says who you are, which Space the folder uses and what is on. Start a new session afterwards. In the next folder the command needs no key file.
+or, from a shell, `node /path/to/skills/bin/mirabase-team.mjs join --key-file ~/me.env`. It checks the key, the Space and one read first; when anything is wrong it stops with an error and changes nothing. Then it copies the key to `~/.config/mirabase/team/<Space>/member.env` (mode 600), writes the same files as `assign` below, the Codex ones too when Codex is installed (`--no-codex` leaves them out), and says who you are, which Space the folder uses and what is on. Start a new session afterwards and accept Claude Code's one-time prompt for the folder's `mirabase` server. In the next folder the command needs no key file.
+
+`/mcp` then lists two `mirabase` servers. The folder's own is the one in use. The plugin's shows as failed when `MIRABASE_API_KEY` is not set. To disconnect the folder again, see [Uninstall](#uninstall).
+
+A worktree of a joined folder joins by itself in its first session. The `mira.*` tools can be missing in that session and are there from the next one.
 
 **Which Space is read?** All of them. You need not choose: a search covers every Space your key reaches, and the answer says which one it comes from. The folder's Space is read first. Name a Space to start there, or say "only in Design".
 
@@ -171,7 +191,7 @@ The agent is told to speak of a Space in the user's language and by its name (ã€
 
 ### Where a conversation goes
 
-A conversation is saved into the Space of the session when you are its only member; otherwise into your own default Space, when your key reaches it and you are its only member; otherwise it is not saved. Session start says which: `this conversation is saved to "Amy" (only you can read it)` or `this conversation is not saved: "Design" is shared by 3 members`. Members are counted again before every save, and a count that fails means it is not saved. An agent with a key of its own is a member too: if you work alone and want its conversations kept, set `MIRABASE_CAPTURE=on`.
+A conversation is saved into the Space of the session when you are its only member; otherwise into your own default Space, when your key reaches it and you are its only member; otherwise it is not saved. Session start says which: `this conversation is saved to "Amy" (only you can read it)` or `this conversation is not saved: "Design" is shared by 3 members`. The first time a conversation will be saved into a Space, Claude Code also shows you which Space it is and who can read it. Members are counted again before every save, and a count that fails means it is not saved. An agent with a key of its own is a member too: if you work alone and want its conversations kept, set `MIRABASE_CAPTURE=on`.
 
 ### Several agents in roles
 
@@ -207,7 +227,7 @@ What the hooks do in such a checkout, and what they write to the Space:
 | When the Space refuses a lease | The edit goes on, and you are told once: others will not see that you are editing this file. This is always so for a member who may write only in one folder (`write_root`), who leaves no handoff either; `join` says it. |
 | Stop, compaction, end | At a stop, reports changed files another session is editing. Writes `/handoffs/<instance>/<date>-<session>.md`, masked like a saved conversation: front matter, the files edited and the uncommitted changes, for a role as for a person. Only when the key's principal is the Space's one member (asked at session start and again before each write; an answer that does not come counts as shared), these come first: the open items (the last reply's "Next step:" lines; when it names none, the unfinished steps of the session's last plan, Claude Code's TodoWrite or Codex's update_plan; else a line saying the reply listed none), the task from the first prompt as a quote, and the last note. A session that edited nothing leaves no note in a shared Space. The file is created with `If-None-Match: *`, then replaced with `If-Match`, read again and retried once after a 412. At the end the session's leases are released and its local state removed. Codex transcripts are read as well as Claude Code's. |
 
-`MIRABASE_RECENT_MINUTES` (30) and `MIRABASE_LEASE_MINUTES` (15) tune the windows. Each hook spends at most a fixed time on requests (10 seconds at session start, 3 before an edit); once the engine does not answer, the hook stops asking, and edits skip the check for a minute, or for ten seconds when the answer was only late. You are told once that edits are not being compared. Files on other branches or worktrees are listed at session start for reference only. The context pack leaves out handoffs and leases, which have their own blocks. Handoffs and leases are files with `memory_exclude`, so memory is not distilled from them. A lease that was released more than a day ago is moved to the Space's trash by the computer that wrote it: at most five per session start, after the session has started, and never another computer's or another member's. A lease that only ran out, because its session was killed, stays. Handoffs stay. Who made a change comes from the engine's display names where it has them, else from the role record `init` keeps on this machine. Timings, request counts and 412s of each hook go to `team/metrics.jsonl` in the plugin's data directory (no text, no key).
+`MIRABASE_RECENT_MINUTES` (30) and `MIRABASE_LEASE_MINUTES` (15) tune the windows. Each hook spends at most a fixed time on requests (10 seconds at session start, 3 before an edit); once the engine does not answer, the hook stops asking, and edits skip the check for a minute, or for ten seconds when the answer was only late. You are told once that edits are not being compared. Prompts go on without the server too: the next try comes after 10 to 60 seconds, and after at most five minutes when it keeps failing. Files are compared within one repository, recognised by the last part of its `origin` URL, so the same path in two repositories gives no warning. Files on other branches or worktrees are listed at session start for reference only. The context pack leaves out handoffs and leases, which have their own blocks. Handoffs and leases are files with `memory_exclude`, so memory is not distilled from them. A lease that was released more than a day ago is moved to the Space's trash by the computer that wrote it: at most five per session start, after the session has started, and never another computer's or another member's. A lease that only ran out, because its session was killed, stays. Handoffs stay. Who made a change comes from the engine's display names where it has them, else from the role record `init` keeps on this machine. Timings, request counts and 412s of each hook go to `team/metrics.jsonl` in the plugin's data directory (no text, no key).
 
 ## Novels with InkOS
 

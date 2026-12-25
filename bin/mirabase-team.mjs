@@ -7,6 +7,8 @@
 //                        [--api-url <address>] [--hooks settings|plugin] [--no-codex]
 //   mirabase-team join   --no [--dir <folder>]     not the Space this repository suggests; not asked again here
 //   mirabase-team status [--dir <folder>]          where this folder looks first, where it saves, who can read that
+//   mirabase-team leave  [--dir <folder> | --all] [--delete-key]   takes the folder (or every folder on this computer)
+//                        out again; the Space and what is in it stay
 //
 // Several agents in roles, set up by an administrator:
 //
@@ -32,12 +34,13 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
-  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, hookShimFile,
+  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
-  spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, trustedAgent,
+  readCheckouts, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, trustedAgent, unassignCheckout,
 } from "../hooks/team.mjs";
 import { declineSuggestion, findSpacesTyped, readersOf } from "../hooks/routing.mjs";
 import { captureLine, findSpace, nameOf, placeOf } from "../hooks/spaces.mjs";
@@ -80,6 +83,8 @@ const fail = (message) => {
   throw new Failure(message);
 };
 const say = (message) => process.stdout.write(`${message}\n`);
+/** How this file is started, for the messages that name a command: the plugin puts nothing on PATH. */
+const SELF = `node "${fileURLToPath(import.meta.url)}"`;
 const warn = (message) => process.stderr.write(`mirabase-team: ${message}\n`);
 
 function readJson(file) {
@@ -193,7 +198,7 @@ async function init(opts) {
     const dir = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
     const stale = findAgent(dir);
     const staleNote = stale !== undefined && stale.agent.space !== spaceId ? ` ${stale.file} still names Space ${stale.agent.space}; it was not changed.` : "";
-    fail(`${message}. Set up so far: ${done.length ? done.join(", ") : "no role"} (recorded in ${teamRecordFile(spaceId)}); no checkout was assigned.${staleNote} Fix the cause and run the same \`mirabase-team init\` again: it reuses what was set up.`);
+    fail(`${message}. Set up so far: ${done.length ? done.join(", ") : "no role"} (recorded in ${teamRecordFile(spaceId)}); no checkout was assigned.${staleNote} Fix the cause and run the same \`${SELF} init\` again: it reuses what was set up.`);
   };
 
   for (const role of roles) {
@@ -370,7 +375,7 @@ async function choosePerson(who, opts) {
   return { person: fallbackPersonName(who.principal.id), unnamed: true };
 }
 
-/** Remembers files as they are, so a join that fails half-way leaves nothing behind. */
+/** Remembers files as they are, so a join or a leave that fails half-way changes nothing. */
 function snapshot(files) {
   const before = files.map((file) => ({ file, text: existsSync(file) ? readFileSync(file) : undefined, mode: existsSync(file) ? statSync(file).mode & 0o777 : 0 }));
   const missing = new Set();
@@ -379,6 +384,9 @@ function snapshot(files) {
     for (const { file, text, mode } of before) {
       if (text === undefined) {
         if (existsSync(file)) unlinkSync(file);
+      } else if (!existsSync(file)) {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, text, { mode });
       } else if (!readFileSync(file).equals(text)) writeFileSync(file, text, { mode });
     }
     for (const dir of [...missing].sort((a, b) => b.length - a.length)) {
@@ -439,10 +447,73 @@ async function joinTeam(opts) {
   if (readOnly) say("This key can only read: your notes and edits are not shared.");
   else if (folder !== undefined) say(`You write only in ${folder}. You are warned about other people's edits, but they are not told which files you edit, and no note is left when a session ends: tell them yourself.`);
   else if (readers !== 1) say("Members can see your name here, the files you edit, and, for a session that edited files, a note naming those files. MIRABASE_HANDOFF=off leaves the note out. What you ask and what is answered is not shared.");
-  say(`Start a new session here to use it.${codex ? " Codex: start it with `mirabase-team run -- codex`, and accept its hooks when it asks." : ""}`);
+  say(`Start a new session here. Accept the one-time prompt from Claude Code to use this folder's \`mirabase\` server.${codex ? ` Codex: start it with \`${SELF} run -- codex\`, and accept its hooks when it asks.` : ""}`);
   if (unnamed) warn(`your name does not fit in letters and digits, so you are shown as ${person}. Run this again with --name <short name> to change it.`);
   if (Array.isArray(from.who.principal.roles) && from.who.principal.roles.includes("tenant_admin") && !Array.isArray(from.who.key?.allowed_space_ids)) warn("this key can do everything in the account. Ask for one limited to your Spaces.");
   for (const w of result.warnings) warn(w);
+}
+
+// ---------- leave ----------
+
+/** One folder out: its files are put back when a write fails. */
+function leaveFolder(top) {
+  const restore = snapshot([...setupFiles(top), excludeFile(top), checkoutsFile()].filter(Boolean));
+  try {
+    return unassignCheckout(top);
+  } catch (error) {
+    restore();
+    return fail(`could not change the settings of ${top}, so everything was put back: ${error instanceof Error ? error.message : "error"}`);
+  }
+}
+
+/**
+ * Takes this folder out of its team, or with `--all` every folder this computer joined: the entries `join` and `assign`
+ * wrote. The Space, its files and the key itself (on the server) stay. `--delete-key` also removes the key files this
+ * tool made that no folder uses any more.
+ */
+function leave(opts) {
+  const all = Object.entries(readCheckouts()).filter(([, r]) => r !== null && typeof r === "object");
+  let folders;
+  if (opts.all === true) folders = all.filter(([, r]) => r.left !== true);
+  else {
+    const dir = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
+    const found = trustedAgent(dir);
+    if (found?.untrusted) fail(`${found.file} was not made on this computer: it came with the repository and is already ignored. Nothing was changed`);
+    if (found === undefined) {
+      say(`${dir} has not joined a Space. Nothing was changed.`);
+      return;
+    }
+    folders = [[found.root, found.record]];
+  }
+  const keys = new Set();
+  for (const [top, record] of folders) {
+    if (typeof record.key_file === "string") keys.add(record.key_file);
+    if (!existsSync(top)) {
+      forgetCheckout(top);
+      continue;
+    }
+    const { changed, others } = leaveFolder(top);
+    say(`Left ${record.space_name === undefined ? spaceLabel(record.space) : quoted(record.space_name, 60)} (${top}). Removed from ${changed.join(", ")}.`);
+    if (opts.all !== true && others.length > 0) say(`Still joined, worktrees of the same repository:\n${others.map((o) => `  ${o}`).join("\n")}`);
+  }
+  if (opts.all === true) {
+    for (const [top, record] of all) if (record.left === true) forgetCheckout(top);
+    if (existsSync(hookShimFile())) unlinkSync(hookShimFile());
+    if (folders.length === 0) say("No folder on this computer has joined a Space.");
+    // A key file can stay behind from a folder that left earlier.
+    for (const file of storedKeyFiles()) keys.add(file);
+  }
+  const used = new Set(Object.values(readCheckouts()).map((r) => r?.key_file));
+  // Only files this tool wrote: a key file the user named with `assign --key-file` is theirs.
+  const mine = [...keys].filter((file) => dirname(dirname(file)) === teamHome() && existsSync(file));
+  for (const file of mine) {
+    if (used.has(file)) say(`Your key stays in ${file}: other folders use it.`);
+    else if (opts["delete-key"] === true) {
+      unlinkSync(file);
+      say(`Deleted ${file}. The key still works until revoked.`);
+    } else say(`Your key stays in ${file}. Pass --delete-key to delete it.`);
+  }
+  if (folders.length > 0) say("Everything in the Space stays there. Open sessions keep their mira.* tools until closed.");
 }
 
 // ---------- assign ----------
@@ -485,7 +556,7 @@ function assign(opts) {
   }
   const usedKeyFile = keyFile ?? roleKeyFile(known.space, role);
   const missing = keyFileProblem(usedKeyFile);
-  if (missing !== undefined) fail(`${role}: ${missing} (${usedKeyFile}); nothing was changed. Run \`mirabase-team init\` or \`rotate --role ${role}\`, or \`mirabase-team join --key-file <file>\` with a key of your own`);
+  if (missing !== undefined) fail(`${role}: ${missing} (${usedKeyFile}); nothing was changed. Run \`${SELF} init\` or \`rotate --role ${role}\`, or \`${SELF} join --key-file <file>\` with a key of your own`);
   const before = trustedAgent(dir);
   if (before?.untrusted) warn(`${before.file} was not assigned on this machine (it may have come with the repository); it is replaced.`);
   const result = assignCheckout({
@@ -502,7 +573,7 @@ function assign(opts) {
   say(`${result.top}: ${result.agent.instance} in Space ${result.agent.space}`);
   say(`wrote ${result.written.join(", ")}${result.excluded ? "; .mirabase/ is excluded from git on this machine" : ""}`);
   for (const w of result.warnings) warn(w);
-  if (opts.codex === true) say("Codex: start it with `mirabase-team run -- codex` so its MCP server gets MIRABASE_API_KEY.");
+  if (opts.codex === true) say(`Codex: start it with \`${SELF} run -- codex\` so its MCP server gets MIRABASE_API_KEY.`);
 }
 
 // ---------- key, run ----------
@@ -510,8 +581,8 @@ function assign(opts) {
 function checkoutKey(opts) {
   const dir = resolve(typeof opts.dir === "string" ? opts.dir : process.cwd());
   const found = trustedAgent(dir);
-  if (found === undefined) fail(`${dir} has not joined a team (no ${AGENT_FILE}); run \`mirabase-team join\` or \`assign\``);
-  if (found.untrusted) fail(`${found.file} was not assigned on this machine; run \`mirabase-team join\` or \`assign\` here first`);
+  if (found === undefined) fail(`${dir} has not joined a team (no ${AGENT_FILE}); run \`${SELF} join\` or \`assign\``);
+  if (found.untrusted) fail(`${found.file} was not assigned on this machine; run \`${SELF} join\` or \`assign\` here first`);
   const file = typeof found.record.key_file === "string" ? found.record.key_file : roleKeyFile(found.record.space, found.record.role);
   try {
     return readKeyFile(file);
@@ -523,7 +594,7 @@ function checkoutKey(opts) {
 function key(opts) {
   const format = opts.format === "env" ? "env" : opts.format === "header" ? "header" : fail("--format header|env is required");
   // The key is for the program reading this output; a terminal is a person's screen and its scrollback.
-  if (process.stdout.isTTY && opts.force !== true) fail("refusing to print a key to a terminal; pipe it, or use `eval \"$(mirabase-team key --format env)\"`");
+  if (process.stdout.isTTY && opts.force !== true) fail(`refusing to print a key to a terminal; pipe it, or use \`eval "$(${SELF} key --format env)"\``);
   const value = checkoutKey(opts);
   if (format === "header") process.stdout.write(`${JSON.stringify({ Authorization: `Bearer ${value}` })}\n`);
   else process.stdout.write(`export MIRABASE_API_KEY='${value.replace(/'/gu, "")}'\n`);
@@ -531,7 +602,7 @@ function key(opts) {
 
 function run(opts) {
   const command = opts.rest ?? [];
-  if (command.length === 0) fail("usage: mirabase-team run [--dir <checkout>] -- <command…>");
+  if (command.length === 0) fail(`usage: ${SELF} run [--dir <checkout>] -- <command…>`);
   const value = checkoutKey(opts);
   const child = spawnSync(command[0], command.slice(1), { stdio: "inherit", env: { ...process.env, MIRABASE_API_KEY: value } });
   if (child.error) fail(`could not start ${oneLine(command[0], 80)} (${child.error.code ?? child.error.name})`);
@@ -546,7 +617,7 @@ function roleRecord(opts) {
   const space = typeof opts.space === "string" ? opts.space : defaultSpace(dir).space;
   const record = readJson(teamRecordFile(space));
   const entry = record?.roles?.[role];
-  if (entry === undefined) fail(`no ${role} key is recorded for Space ${space}; run \`mirabase-team init\``);
+  if (entry === undefined) fail(`no ${role} key is recorded for Space ${space}; run \`${SELF} init\``);
   return { role, space, record, entry };
 }
 
@@ -571,7 +642,7 @@ async function revoke(opts) {
   record.roles[role] = { ...entry, key_id: undefined, revoked_at: new Date().toISOString() };
   delete record.roles[role].key_id;
   writeRecord(teamRecordFile(space), record);
-  say(`${role}: key revoked and its file removed. Run \`mirabase-team init --roles ${role}\` to issue a new one.`);
+  say(`${role}: key revoked and its file removed. Run \`${SELF} init --roles ${role}\` to issue a new one.`);
 }
 
 // ---------- status ----------
@@ -602,7 +673,7 @@ async function status(opts) {
     return;
   }
   if (found.untrusted) {
-    say(`${found.file}: not assigned on this machine, so the hooks ignore it. Run \`mirabase-team assign\` here to join the team.`);
+    say(`${found.file}: not assigned on this machine, so the hooks ignore it. Run \`${SELF} assign\` here to join the team.`);
     process.exitCode = 1;
     return;
   }
@@ -626,14 +697,32 @@ async function status(opts) {
   await sayPlace({ ...settings(), apiUrl: apiUrlOf(opts, a.api_url), apiKey: readKeyFile(file), space: a.space, apiProblem: undefined }, true);
 }
 
-const COMMANDS = { join: joinTeam, init, assign, key, run, rotate, revoke, status, whoami: status };
+const USAGE = `Usage: node mirabase-team.mjs <command> [options]
+
+  join    --key-file <file>     connect this folder to a Space with your own key
+  status                        what this folder is connected to, and who can read it
+  leave   [--all]               take this folder, or every folder, out again
+
+With an administrator key, for several agents in roles:
+  init    --space <Space> --admin-key-file <file>
+  assign  --role <role>         connect a checkout or worktree as that role
+  rotate, revoke  --role <role> --admin-key-file <file>
+
+For other programs:
+  run     -- <command>          start a command with this folder's key
+  key     --format header|env
+
+Every option: https://github.com/mirabase/skills#a-team-in-one-space`;
+
+const COMMANDS = { join: joinTeam, leave, init, assign, key, run, rotate, revoke, status, whoami: status };
 
 export async function main(argv) {
   const [command, ...rest] = argv;
   const action = COMMANDS[command ?? ""];
   if (action === undefined) {
-    say("usage: mirabase-team join|init|assign|key|run|rotate|revoke|status [options]  (see the top of this file)");
-    process.exitCode = command === undefined || command === "--help" || command === "-h" ? 0 : 2;
+    if (command !== undefined && !["--help", "-h", "help"].includes(command)) warn(`there is no command ${oneLine(command, 40)}`);
+    say(USAGE);
+    process.exitCode = command === undefined || ["--help", "-h", "help"].includes(command) ? 0 : 2;
     return;
   }
   try {

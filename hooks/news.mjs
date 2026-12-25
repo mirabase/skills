@@ -5,8 +5,8 @@
 // and when. A new team memory shows its text. MIRABASE_NEWS=off, or MIRABASE_RECALL=off, turns it off.
 //
 // Left out: the caller's own changes, the plugin's own files (/leases/, /handoffs/, /.mirabase/), and everything before
-// the last answer. The check has 1.5 seconds in all, says nothing when it fails, and is not made again for a minute after
-// a failure. The text was written by other people: it is cleaned and handed over inside <mirabase-space-content>.
+// the last answer. The check has 1.5 seconds in all, says nothing when it fails, and is not made again for a while after
+// a failure (see serverQuiet). The text was written by other people: it is cleaned and handed over inside <mirabase-space-content>.
 //
 // An engine without memory events (the default up to 0.11.8) refuses `ops`: a saved memory is then a `create` without a
 // path, and at most three of those are looked up. An engine without `exclude_actor` gets no such parameter, and the
@@ -68,6 +68,31 @@ const query = (state, extra) => spacePath({ space: state.space }, `changes?${ext
 const sameFeed = (config, state) => state !== undefined && state.space === config.space && state.apiUrl === config.apiUrl;
 const refusedParameter = (status) => status === 422 || status === 400;
 
+/** The longest pause after several failures in a row. */
+const LONGEST_BACKOFF_MS = 5 * 60_000;
+
+function stored(config, sid) {
+  try {
+    const state = JSON.parse(readFileSync(stateFile(config, sid), "utf8"));
+    return state !== null && typeof state === "object" && sameFeed(config, state) ? state : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether this session just found the server not answering, so a prompt does not wait for it again. Each failure in a
+ * row makes the pause longer (10 seconds after a late answer, a minute after none, five minutes at most): without it,
+ * working offline costs 1.5 seconds at every prompt.
+ */
+export const serverQuiet = (config, sid) => (stored(config, sid)?.quietUntil ?? 0) > Date.now();
+
+function pause(config, sid, state, result) {
+  const misses = (state.misses ?? 0) + 1;
+  const first = [401, 403, 404].includes(result.status) ? REFUSED_BACKOFF_MS : result.error === "TimeoutError" ? SLOW_BACKOFF_MS : BACKOFF_MS;
+  save(config, sid, { ...state, misses, quietUntil: Date.now() + Math.max(first, Math.min(first * 3 ** (misses - 1), LONGEST_BACKOFF_MS)) });
+}
+
 const SHAPES = [{ ops: true, exclude: true }, { ops: false, exclude: true }, { ops: false, exclude: false }];
 const SHAPE_TTL_MS = 60 * 60_000;
 const shapeFile = (config) => join(config.dataDir, "news-feed.json");
@@ -98,7 +123,11 @@ export async function startNews(config, sid, who) {
       if (shape !== known) writePrivate(shapeFile(config), { apiUrl: config.apiUrl, shape: SHAPES.indexOf(shape), at: Date.now() });
       return;
     }
-    if (!refusedParameter(result.status)) return;
+    if (!refusedParameter(result.status)) {
+      const { apiUrl, space } = config;
+      pause(config, sid, { apiUrl, space, misses: stored(config, sid)?.misses }, result);
+      return;
+    }
   }
 }
 
@@ -159,13 +188,14 @@ const block = (lines) => ["<mirabase-space-content>", "New from others in this M
 export async function checkNews(config, sid, { everyMs = 0 } = {}) {
   if (!newsOn(config) || !sid) return "";
   const own = { ...config, down: false, deadline: Math.min(config.deadline ?? Infinity, Date.now() + BUDGET_MS) };
+  if (serverQuiet(config, sid)) return "";
   const state = load(config, sid);
   if (!sameFeed(config, state)) {
     await startNews(own, sid);
     return "";
   }
   const now = Date.now();
-  if ((state.quietUntil ?? 0) > now || now - (state.checkedAt ?? 0) < everyMs) return "";
+  if (now - (state.checkedAt ?? 0) < everyMs) return "";
   // Written before the request, so hooks that run at the same time do not all ask.
   save(config, sid, { ...state, checkedAt: now });
   const items = new Map();
@@ -180,16 +210,14 @@ export async function checkNews(config, sid, { everyMs = 0 } = {}) {
     }
     if (!result.ok || !Array.isArray(result.json?.data) || typeof result.json.cursor !== "string") {
       if (page > 0) break;
-      const refused = [401, 403, 404].includes(result.status);
-      const wait = refused ? REFUSED_BACKOFF_MS : result.error === "TimeoutError" ? SLOW_BACKOFF_MS : BACKOFF_MS;
-      save(config, sid, { ...state, checkedAt: now, quietUntil: Date.now() + wait });
+      pause(config, sid, { ...state, checkedAt: now }, result);
       return "";
     }
     collect(state, result.json.data, items);
     cursor = result.json.cursor;
     if (result.json.has_more !== true) break;
   }
-  save(config, sid, { ...state, cursor, checkedAt: now, quietUntil: 0 });
+  save(config, sid, { ...state, cursor, checkedAt: now, quietUntil: 0, misses: 0 });
   if (items.size === 0) return "";
   const newest = [...items.values()].reverse();
   const memories = newest.filter((i) => i.memory !== undefined);

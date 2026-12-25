@@ -26,13 +26,13 @@
 // and kept on this machine, is masked with redactSecrets; local files are private to the user (0600 in a 0700 folder).
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { redactSecrets } from "./experience.mjs";
-import { addressProblem, MEMORY_MAY_BE_PARTIAL, spaceText, VERSION } from "./mirabase.mjs";
+import { addressProblem, isOff, MEMORY_MAY_BE_PARTIAL, settings, spaceText, VERSION } from "./mirabase.mjs";
 
 export const AGENT_FILE = join(".mirabase", "agent.json");
 export const DEFAULT_API_URL = "https://api.mirabase.io";
@@ -64,6 +64,9 @@ const OTHER_NOTE_CHARS = 600;
 const TEAM_MEMORY_CHARS = 3_000;
 const TASK_CHARS = 600;
 const FEATURE_TTL_MS = 60 * 60_000;
+/** How long a hook waits for another hook that is writing the same file, and when that one counts as killed. */
+const LOCK_WAIT_MS = 500;
+const LOCK_STALE_MS = 5_000;
 /** Where the workspace name comes from when an orchestrator made the worktree, in this order; else the folder's name. */
 export const WORKSPACE_ENV = ["CONDUCTOR_WORKSPACE_NAME", "ORCA_WORKSPACE_NAME", "PARADEV_WORKSPACE_NAME", "SUPERSET_WORKSPACE_NAME", "EMDASH_TASK_NAME", "WM_HANDLE", "CCMANAGER_WORKTREE_BRANCH"];
 const INSTANCE_SHAPE = /^[A-Za-z0-9._@-]{1,100}$/u;
@@ -187,11 +190,56 @@ export function readCheckouts(env = process.env) {
   return readPrivateJson(checkoutsFile(env));
 }
 
+/**
+ * Runs `change` while no other process changes `file`: read, change and write are one step. Hooks of several agents run
+ * at the same moment (an orchestrator that opens five worktrees, a session with six subagents), and without this the
+ * last one to write undoes the others. It waits half a second at most, then goes ahead: a hook never hangs on a lock.
+ */
+function whileLocked(file, change) {
+  const lock = `${file}.lock`;
+  const until = Date.now() + LOCK_WAIT_MS;
+  let mine = false;
+  privateDir(dirname(file));
+  while (!mine) {
+    try {
+      closeSync(openSync(lock, "wx", 0o600));
+      mine = true;
+    } catch (error) {
+      if (error?.code !== "EEXIST" || Date.now() > until) break;
+      try {
+        // Left by a process that was killed.
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) unlinkSync(lock);
+      } catch {
+        // Freed meanwhile.
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.random() * 10);
+    }
+  }
+  try {
+    return change();
+  } finally {
+    if (mine) {
+      try {
+        unlinkSync(lock);
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+}
+
 /** Records a checkout as assigned on this machine (by `mirabase-team assign` and the worktree hooks). */
 export function recordCheckout(root, entry, env = process.env) {
-  const all = readCheckouts(env);
-  all[realOf(root)] = { ...entry, recorded_at: nowIso() };
-  writePrivateJson(checkoutsFile(env), all);
+  whileLocked(checkoutsFile(env), () => writePrivateJson(checkoutsFile(env), { ...readCheckouts(env), [realOf(root)]: { ...entry, recorded_at: nowIso() } }));
+}
+
+/** Takes a checkout out of this machine's record. Returns what was recorded, or undefined. */
+export function forgetCheckout(root, env = process.env) {
+  return whileLocked(checkoutsFile(env), () => {
+    const { [realOf(root)]: gone, ...others } = readCheckouts(env);
+    if (gone !== undefined) writePrivateJson(checkoutsFile(env), others);
+    return gone;
+  });
 }
 
 /**
@@ -265,7 +313,6 @@ export function teamSettings(cwd, env = process.env, host = "claude") {
   }
   // A person's key goes only to the address it was checked with when they joined.
   const apiUrl = String((typeof r.person === "string" ? "" : (env.MIRABASE_API_URL ?? "").trim()) || r.api_url || DEFAULT_API_URL).replace(/(?<!\/)\/+$/u, "");
-  const context = (env.MIRABASE_TASK_CONTEXT ?? "").trim().toLowerCase();
   return {
     root: found.root,
     space: r.space,
@@ -280,13 +327,13 @@ export function teamSettings(cwd, env = process.env, host = "claude") {
     recentMinutes: positive(env.MIRABASE_RECENT_MINUTES ?? a.recent_minutes, 30),
     leaseMinutes: positive(env.MIRABASE_LEASE_MINUTES ?? a.lease_minutes, 15),
     /** `on` or `off` when set; otherwise the context pack follows the conversation-save switch. */
-    taskContext: context === "on" || context === "off" ? context : undefined,
+    taskContext: settings(env, host).taskContext,
     names: readJsonFile(principalsFile(r.space, env)) ?? {},
     /** Set when a person joined with their own key (`mirabase-team join`). */
     person: typeof r.person === "string" && r.person !== "" ? r.person : undefined,
     spaceName: typeof r.space_name === "string" && r.space_name !== "" ? r.space_name : undefined,
     /** `off` writes no handoff files into the Space. */
-    handoffs: (env.MIRABASE_HANDOFF ?? "on").trim().toLowerCase() !== "off",
+    handoffs: !isOff(env.MIRABASE_HANDOFF),
   };
 }
 
@@ -411,13 +458,24 @@ function git(cwd, args) {
 
 const checkoutMark = (top) => createHash("sha256").update(`${hostname()}:${top}`).digest("hex").slice(0, 12);
 
+/**
+ * Which repository a checkout belongs to: a digest of the last part of the origin's address, so a clone over ssh, one
+ * over https and a fork are the same repository. "" without an origin, which is compared with every repository. Two
+ * repositories of a team share its Space and have a `package.json` on `main` each: those are not one file.
+ */
+export function repositoryMark(origin) {
+  const name = String(origin ?? "").trim().replace(/[/\\]+$/u, "").replace(/\.git$/iu, "").split(/[/\\:]/u).at(-1).toLowerCase();
+  return name === "" ? "" : createHash("sha256").update(`repository:${name}`).digest("hex").slice(0, 12);
+}
+
 export function gitInfo(dir) {
   const top = git(dir, ["rev-parse", "--show-toplevel"]);
-  if (!top) return { top: "", branch: "", head: "", checkout: "", worktree: basename(dir) };
+  if (!top) return { top: "", branch: "", head: "", checkout: "", repo: "", worktree: basename(dir) };
   return {
     top,
     branch: git(top, ["rev-parse", "--abbrev-ref", "HEAD"]),
     head: git(top, ["rev-parse", "--short", "HEAD"]),
+    repo: repositoryMark(git(top, ["config", "--get", "remote.origin.url"])),
     // The checkout's identity: a digest of the machine and the folder, so no local path is written to the Space.
     checkout: checkoutMark(top),
     worktree: basename(top),
@@ -806,8 +864,15 @@ function appendPrivate(file, line) {
   appendFileSync(file, line, { mode: 0o600 });
 }
 
+/** The state as it was when it was loaded, carried by the loaded object (and copies of it), never written. */
+const LOADED = Symbol("loaded");
+
 export function loadState(config, sid) {
-  const state = readJsonFile(stateFile(config, sid)) ?? {};
+  const state = stateOf(readJsonFile(stateFile(config, sid)) ?? {});
+  return { ...state, [LOADED]: structuredClone(state) };
+}
+
+function stateOf(state) {
   return {
     leases: state.leases ?? {}, touched: state.touched ?? {}, prompted: Boolean(state.prompted), packIds: state.packIds ?? [],
     warned: state.warned ?? {}, unreachableUntil: typeof state.unreachableUntil === "number" ? state.unreachableUntil : 0,
@@ -825,7 +890,43 @@ export function loadState(config, sid) {
     folders: Array.isArray(state.folders) ? state.folders : [],
   };
 }
-export const saveState = (config, sid, state) => writeAtomic(stateFile(config, sid), state);
+
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * What this hook changed since it loaded the state, put on top of what is in the file now. Subagents share the
+ * session's id, so several hooks load, wait for the server and save at the same time: saving the whole object would
+ * lose the files the others edited (missing from the handoff) and their leases (never released).
+ */
+function mergeState(now, mine, before) {
+  const out = { ...now };
+  for (const [key, value] of Object.entries(mine)) {
+    const was = before[key];
+    if (same(value, was)) continue;
+    if (Array.isArray(value)) out[key] = [...now[key], ...value.filter((v) => !was.includes(v) && !now[key].includes(v))].slice(-100);
+    else if (value !== null && typeof value === "object") {
+      out[key] = { ...now[key] };
+      for (const name of new Set([...Object.keys(was), ...Object.keys(value)])) {
+        if (same(value[name], was[name])) continue;
+        const there = out[key][name];
+        if (value[name] === undefined) {
+          // Given up here; kept when another hook took it again meanwhile.
+          if (same(there, was[name])) delete out[key][name];
+        } else if (key === "touched") out[key][name] = { edits: (there?.edits ?? 0) + value[name].edits - (was[name]?.edits ?? 0), at: value[name].at };
+        else if (key === "warned" && there?.session === value[name].session) out[key][name] = { ...value[name], calls: [...new Set([...(there.calls ?? []), ...(value[name].calls ?? [])])].slice(-8) };
+        // Of two claims of one file, the later has the etag that still counts.
+        else if (key !== "leases" || !(there?.at > value[name].at)) out[key][name] = value[name];
+      }
+    } else out[key] = value;
+  }
+  return out;
+}
+
+export function saveState(config, sid, state) {
+  const file = stateFile(config, sid);
+  const before = state[LOADED] ?? stateOf({});
+  whileLocked(file, () => writeAtomic(file, mergeState(stateOf(readJsonFile(file) ?? {}), state, before)));
+}
 export const loadHandoff = (config, sid) => readJsonFile(handoffFile(config, sid)) ?? {};
 export const saveHandoff = (config, sid, value) => writeAtomic(handoffFile(config, sid), value);
 
@@ -839,13 +940,16 @@ const endedSessions = (config) => Object.fromEntries(Object.entries(readJsonFile
  * that, which takes a write each; until then, and when it fails, the person's next session is not stopped by their own.
  */
 export function noteEnded(config, sid) {
-  writeAtomic(endedFile(config), { ...endedSessions(config), [shortSession(sid)]: Date.now() });
+  whileLocked(endedFile(config), () => writeAtomic(endedFile(config), { ...endedSessions(config), [shortSession(sid)]: Date.now() }));
 }
 
 /** A session that goes on (`--resume`) is not ended any more. */
 export function noteStarted(config, sid) {
-  const { [shortSession(sid)]: ended, ...others } = endedSessions(config);
-  if (ended !== undefined) writeAtomic(endedFile(config), others);
+  if (endedSessions(config)[shortSession(sid)] === undefined) return;
+  whileLocked(endedFile(config), () => {
+    const { [shortSession(sid)]: ended, ...others } = endedSessions(config);
+    if (ended !== undefined) writeAtomic(endedFile(config), others);
+  });
 }
 
 /** After SessionEnd the session's local files are not needed: the handoff is in the Space. */
@@ -1170,10 +1274,12 @@ export function validLease(value, file) {
   if (typeof l.checkout !== "string" || (l.checkout !== "" && !CHECKOUT_SHAPE.test(l.checkout))) return undefined;
   if (!isTime(l.since) || !isTime(l.expires) || (l.last_edit_at !== null && l.last_edit_at !== undefined && !isTime(l.last_edit_at))) return undefined;
   if (typeof l.released !== "boolean") return undefined;
+  // Leases of older plugin versions do not name the repository.
+  if (l.repo !== undefined && l.repo !== "" && (typeof l.repo !== "string" || !CHECKOUT_SHAPE.test(l.repo))) return undefined;
   if (file !== undefined && file !== leaseFile(leaseScope(l.branch, l.checkout), l.path, l.instance)) return undefined;
   return {
     path: l.path, instance: l.instance, session: l.session, branch: l.branch, checkout: l.checkout,
-    since: l.since, expires: l.expires, last_edit_at: l.last_edit_at ?? null, released: l.released,
+    since: l.since, expires: l.expires, last_edit_at: l.last_edit_at ?? null, released: l.released, repo: l.repo ?? "",
   };
 }
 
@@ -1196,6 +1302,7 @@ function leaseBody(config, sid, g, rel, extra = {}) {
     session: shortSession(sid),
     branch: g.branch,
     checkout: g.checkout,
+    ...(g.repo ? { repo: g.repo } : {}),
     worktree: g.worktree,
     since: new Date(now).toISOString(),
     last_edit_at: null,
@@ -1224,7 +1331,7 @@ const predecessor = (config, g, l) => (!leaseActive(l) || endedHere(config, l)) 
  * throwing it away is not.
  */
 const rival = (config, g, me, l, withPredecessor = false) =>
-  l.session !== me && (withPredecessor || !predecessor(config, g, l)) && (leaseActive(l) || recentlyEdited(config, l));
+  l.session !== me && !(g.repo && l.repo && g.repo !== l.repo) && (withPredecessor || !predecessor(config, g, l)) && (leaseActive(l) || recentlyEdited(config, l));
 const sameScope = (g, l) => (l.branch !== "" && l.branch !== "HEAD" && l.branch === g.branch) || (l.checkout !== "" && l.checkout === g.checkout);
 
 /**
@@ -1624,6 +1731,8 @@ export async function contextPack(config, task, budget, { skip = [] } = {}) {
   const text = kept.length === items.length && rendered !== ""
     ? rendered
     : [start > 0 ? rendered.slice(0, start).trim() : "", ...kept.map((i) => `[${i.citation_id}] ${i.path ?? i.title ?? ""}\n${i.text ?? ""}`)].filter(Boolean).join("\n\n");
+  // An answer that found nothing is still a page of text; it would only take up room in the conversation.
+  if (kept.length === 0 && !/^(?:##? )?Memory\b/mu.test(text)) return { text: "", tokens: 0, status: result.status, dropped: items.length };
   return { text: spaceText(text).trim(), packId: result.json.pack_id, tokens: kept.length === items.length ? result.json.tokens_used : Math.ceil(text.length / 4), status: result.status, dropped: items.length - kept.length };
 }
 
@@ -1638,6 +1747,12 @@ export const taskContextOn = (config) => {
   if (asked !== undefined) return asked === "on";
   return config.capture && (config.team !== undefined || config.spaceNamed === true);
 };
+
+/** The memory file as it is shown: "" while it holds only its heading, as in a new Space. */
+export function memoryText(text) {
+  const shown = spaceText(String(text ?? "")).trim();
+  return /^#[^\n]*$/u.test(shown) ? "" : shown;
+}
 
 /** The handoff files under /handoffs, newest first. */
 const byModified = (a, b) => String(b.modified_at ?? b.updated_at ?? "").localeCompare(String(a.modified_at ?? a.updated_at ?? ""));
@@ -1728,7 +1843,7 @@ export async function teamStart(config, sid, whoPromise) {
   }
   const props = (Array.isArray(proposals.json?.data) ? proposals.json.data : []).slice(0, 5)
     .map((p) => `- ${spaceText(String(p.path ?? p.entry_id ?? "?")).slice(0, 200)} (proposal ${spaceText(String(p.id ?? "?")).slice(0, 40)})`);
-  const remembered = memory.ok ? clip(spaceText(String(memory.text ?? "")).trim(), TEAM_MEMORY_CHARS) : "";
+  const remembered = memory.ok ? clip(memoryText(memory.text), TEAM_MEMORY_CHARS) : "";
 
   // In the order of importance, which decides what gets in. `at` is where the block stands: what changes least comes
   // first (0; without a number 1), so two session starts share as much of their beginning as they can.
@@ -1904,9 +2019,8 @@ export function mergeHooks(settings, ours, mark) {
   return { ...settings, hooks };
 }
 
-/** Puts `[mcp_servers.mirabase]` into a Codex config.toml, replacing an earlier one and keeping everything else. */
-export function mergeCodexToml(text, apiUrl) {
-  const section = `[mcp_servers.mirabase]\nurl = ${JSON.stringify(`${apiUrl}/mcp`)}\nbearer_token_env_var = "MIRABASE_API_KEY"\n`;
+/** A Codex config.toml without its `[mcp_servers.mirabase]`, and without empty lines at the end. */
+function withoutCodexServer(text) {
   const lines = String(text ?? "").split("\n");
   const out = [];
   let skipping = false;
@@ -1915,12 +2029,24 @@ export function mergeCodexToml(text, apiUrl) {
     if (header) skipping = header[1].trim() === "mcp_servers.mirabase" || header[1].trim().startsWith("mcp_servers.mirabase.");
     if (!skipping) out.push(line);
   }
-  const kept = out.join("\n").replace(/(?<!\n)\n+$/u, "");
+  return out.join("\n").replace(/(?<!\n)\n+$/u, "").trimEnd();
+}
+
+/** Puts `[mcp_servers.mirabase]` into a Codex config.toml, replacing an earlier one and keeping everything else. */
+export function mergeCodexToml(text, apiUrl) {
+  const section = `[mcp_servers.mirabase]\nurl = ${JSON.stringify(`${apiUrl}/mcp`)}\nbearer_token_env_var = "MIRABASE_API_KEY"\n`;
+  const kept = withoutCodexServer(text);
   return `${kept === "" ? "" : `${kept}\n\n`}${section}`;
 }
 
 /** What a person's record has on top of a role's. */
 const whoOf = (person, spaceName) => ({ ...(person === undefined ? {} : { person }), ...(spaceName === undefined ? {} : { space_name: spaceName }) });
+
+/** The server entry of a checkout's `.mcp.json`: the key from this machine's record (`helper`), or from the environment. */
+const mcpEntry = (mode, apiUrl, shim, top) => ({
+  type: "http", url: `${apiUrl}/mcp`,
+  ...(mode === "env" ? { headers: { Authorization: "Bearer ${MIRABASE_API_KEY}" } } : { headersHelper: `node ${quote(shim)} key --dir ${quote(realOf(top))}` }),
+});
 
 /** The plugin's hook script, as the settings name it. */
 export const pluginHookScript = () => join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "hooks", "mirabase.mjs");
@@ -1975,9 +2101,7 @@ export function assignCheckout(options, env = process.env) {
     const file = join(top, ".mcp.json");
     const value = readJsonForMerge(file);
     value.mcpServers = value.mcpServers !== null && typeof value.mcpServers === "object" ? value.mcpServers : {};
-    value.mcpServers.mirabase = mcp === "env"
-      ? { type: "http", url: `${options.apiUrl}/mcp`, headers: { Authorization: "Bearer ${MIRABASE_API_KEY}" } }
-      : { type: "http", url: `${options.apiUrl}/mcp`, headersHelper: `node ${quote(shim)} key --dir ${quote(realOf(top))}` };
+    value.mcpServers.mirabase = mcpEntry(mcp, options.apiUrl, shim, top);
     writeJson(file, value);
     written.push(".mcp.json");
     if (tracked(top, ".mcp.json")) warnings.push(".mcp.json is tracked by git and now holds a local path: do not commit this change.");
@@ -2005,6 +2129,71 @@ export function assignCheckout(options, env = process.env) {
   return { top, agent, written, excluded, warnings };
 }
 
+/** Lines `assign` and `join` may have added to `info/exclude`, with the file each one hides. */
+const EXCLUDED = [[".mirabase/", ".mirabase"], [`/${AGENT_FILE}`, AGENT_FILE], ...[".mcp.json", ".claude/settings.local.json", ".claude/settings.json", ".codex/config.toml", ".codex/hooks.json"].map((rel) => [`/${rel}`, rel])];
+
+const commonDir = (dir) => git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+
+/** The files of a checkout that `unassignCheckout` may change: what a caller remembers to put back. */
+export const setupFiles = (top) => [AGENT_FILE, ".mcp.json", ".claude/settings.local.json", ".claude/settings.json", ".codex/config.toml", ".codex/hooks.json"].map((rel) => join(top, rel));
+
+/**
+ * The reverse of assignCheckout: takes this plugin's entries out of the files it wrote into, removes a file only when
+ * nothing else is left in it and git does not track it, and forgets the checkout on this machine. The key file and the
+ * Space are not touched. Returns the paths changed and the other checkouts of the repository that are still joined.
+ */
+export function unassignCheckout(top, env = process.env) {
+  const changed = [];
+  const put = (rel, value, empty) => {
+    const file = join(top, rel);
+    if (empty && !tracked(top, rel)) {
+      unlinkSync(file);
+      try {
+        // Only a folder with nothing in it goes.
+        if (dirname(rel) !== ".") rmdirSync(dirname(file));
+      } catch {
+        // Something else is in it.
+      }
+    } else writeFileSync(file, typeof value === "string" ? value : `${JSON.stringify(value, null, 2)}\n`);
+    changed.push(rel);
+  };
+  const mcp = readJsonForMerge(join(top, ".mcp.json"));
+  const ours = mcp.mcpServers?.mirabase;
+  const agent = readJsonFile(join(top, AGENT_FILE)) ?? {};
+  if (ours !== undefined && (String(ours.headersHelper ?? "").includes("mirabase-hook.mjs") || (agent.mcp === "env" && ours.url === `${agent.api_url}/mcp`))) {
+    const { mirabase, ...servers } = mcp.mcpServers;
+    put(".mcp.json", { ...mcp, mcpServers: servers }, Object.keys(servers).length === 0 && Object.keys(mcp).length === 1);
+  }
+  for (const rel of [".claude/settings.local.json", ".claude/settings.json", ".codex/hooks.json"]) {
+    const before = readJsonForMerge(join(top, rel));
+    if (!JSON.stringify(before.hooks ?? {}).includes(VIA_SETTINGS)) continue;
+    const { hooks, ...rest } = mergeHooks(before, {}, "mirabase.mjs");
+    const value = Object.keys(hooks).length === 0 ? rest : { ...rest, hooks };
+    put(rel, value, Object.keys(value).length === 0);
+    if (rel !== ".codex/hooks.json") continue;
+    // The server entry in config.toml came with these hooks.
+    const toml = join(top, ".codex", "config.toml");
+    const kept = existsSync(toml) ? withoutCodexServer(readFileSync(toml, "utf8")) : undefined;
+    if (kept !== undefined) put(".codex/config.toml", kept === "" ? "" : `${kept}\n`, kept === "");
+  }
+  if (existsSync(join(top, AGENT_FILE))) put(AGENT_FILE, "", true);
+  const common = commonDir(top);
+  forgetCheckout(top, env);
+  const others = common ? Object.entries(readCheckouts(env)).filter(([dir, r]) => r?.left !== true && existsSync(join(dir, AGENT_FILE)) && commonDir(dir) === common).map(([dir]) => dir) : [];
+  // The excludes are shared by all worktrees of the repository: the last one to leave takes them out.
+  const exclude = excludeFile(top);
+  if (exclude !== undefined && others.length === 0 && existsSync(exclude)) {
+    const gone = EXCLUDED.filter(([, rel]) => !existsSync(join(top, rel))).map(([line]) => line);
+    const text = readFileSync(exclude, "utf8");
+    const kept = text.split("\n").filter((line) => !gone.includes(line)).join("\n");
+    if (kept !== text) writeFileSync(exclude, kept);
+  }
+  // A worktree joins by itself while the main checkout is joined: remember that this one was taken out.
+  const main = common ? trustedAgent(dirname(common), env) : undefined;
+  if (main !== undefined && !main.untrusted && realOf(main.root) !== realOf(top)) recordCheckout(top, { left: true }, env);
+  return { changed, others };
+}
+
 /**
  * Whether the plugin's own copy of a hook should step aside for the copy in the project's settings: only while that
  * copy can run (its plugin folder still exists). Older assignments without `hook_target` step aside as before.
@@ -2017,12 +2206,14 @@ export function settingsHooksRun(found) {
 
 /**
  * A linked worktree of a checkout that joined a team on this machine, opened without its own agent.json (made by a tool
- * that did not run `mirabase-team assign`): it joins as the main checkout's `worktree_role`. Only agent.json and this
- * machine's record are written.
+ * that did not run `mirabase-team assign`): it joins as the main checkout's `worktree_role`. Written are agent.json,
+ * this machine's record and, when the worktree has none, the `.mcp.json` git did not copy into it: without that the
+ * mira.* tools of somebody who joined with a key file are missing there. Claude Code reads `.mcp.json` before the
+ * hooks run, so the tools are there from the worktree's second session on.
  */
 export function inheritAssignment(cwd, env = process.env) {
   const top = git(cwd, ["rev-parse", "--show-toplevel"]);
-  if (!top || existsSync(join(top, AGENT_FILE))) return undefined;
+  if (!top || existsSync(join(top, AGENT_FILE)) || readCheckouts(env)[realOf(top)]?.left === true) return undefined;
   let gitFile;
   try {
     if (!statSync(join(top, ".git")).isFile()) return undefined;
@@ -2049,12 +2240,18 @@ export function inheritAssignment(cwd, env = process.env) {
     key_file: keyFile,
     hooks: parent.hooks,
     ...(parent.hook_target ? { hook_target: parent.hook_target } : {}),
+    ...(parent.mcp ? { mcp: parent.mcp } : {}),
     inherited_from: "main checkout",
     assigned_at: nowIso(),
     tool: "mirabase-team",
   };
   writeJson(join(top, AGENT_FILE), agent);
   recordCheckout(top, { space: main.record.space, role, instance, api_url: main.record.api_url, key_file: keyFile, hooks: parent.hooks, ...whoOf(person, main.record.space_name) }, env);
+  // Only where git keeps the file out of sight already (the main checkout's exclude holds for its worktrees).
+  if ((parent.mcp === "helper" || parent.mcp === "env") && !existsSync(join(top, ".mcp.json")) && git(top, ["check-ignore", ".mcp.json"]) !== "") {
+    writeJson(join(top, ".mcp.json"), { mcpServers: { mirabase: mcpEntry(parent.mcp, main.record.api_url, writeHookShim(env), top) } });
+    return { ...agent, toolsNextTime: true };
+  }
   return agent;
 }
 

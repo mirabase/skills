@@ -56,7 +56,8 @@ async function gate(argv) {
   for await (const chunk of process.stdin) raw += chunk;
   const input = parseInput(raw);
   const where = typeof input.cwd === "string" && input.cwd !== "" ? input.cwd : process.cwd();
-  if (!teamFileNear(where) && !(argv[0] === "post-tool" && newsDue(input.session_id))) return;
+  // A subagent's edit does not fetch the news: it would be told, and the agent the user talks to would not.
+  if (!teamFileNear(where) && !(argv[0] === "post-tool" && input.agent_id === undefined && newsDue(input.session_id))) return;
   const { runHook } = await import("./mirabase.mjs");
   await runHook(argv, input);
 }

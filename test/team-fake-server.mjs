@@ -25,6 +25,16 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 
+/**
+ * What a Claude Code session start printed, as two readers get it: `stdout` is what the agent gets, `shown` the line the
+ * host shows the person (then the output is one JSON object, else plain text). Any other output stays as it is.
+ */
+export function splitNotice(stdout) {
+  if (!stdout.startsWith('{"systemMessage":')) return { stdout };
+  const out = JSON.parse(stdout);
+  return out.hookSpecificOutput?.hookEventName === "SessionStart" ? { stdout: `${out.hookSpecificOutput.additionalContext}\n`, shown: out.systemMessage } : { stdout };
+}
+
 const id = (p) => `${p}_${randomBytes(8).toString("hex")}`;
 const now = () => new Date().toISOString();
 

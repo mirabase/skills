@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { newsDue } from "../hooks/gate.mjs";
 import { EDIT_EVERY_MS } from "../hooks/news.mjs";
-import { createFakeMirabase } from "./team-fake-server.mjs";
+import { createFakeMirabase, splitNotice } from "./team-fake-server.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK = join(ROOT, "hooks", "mirabase.mjs");
@@ -62,7 +62,7 @@ function run(args, input, env = {}) {
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.on("close", (code) => done({ code, stdout, stderr, ms: Date.now() - started }));
+    child.on("close", (code) => done({ code, ...splitNotice(stdout), stderr, ms: Date.now() - started }));
     child.stdin.end(JSON.stringify(input));
   });
 }

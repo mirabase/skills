@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { fitBlocks, gitInfo, leaseFile, leaseScope } from "../hooks/team.mjs";
-import { createFakeMirabase } from "./team-fake-server.mjs";
+import { createFakeMirabase, splitNotice } from "./team-fake-server.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const AMY = "mb_test_stable_amy";
@@ -28,7 +28,7 @@ const run = (args, { input, env = {} } = {}) => new Promise((done) => {
   let stderr = "";
   child.stdout.on("data", (d) => (stdout += d));
   child.stderr.on("data", (d) => (stderr += d));
-  child.on("close", (code) => done({ code, stdout, stderr }));
+  child.on("close", (code) => done({ code, ...splitNotice(stdout), stderr }));
   child.stdin.end(input === undefined ? "" : JSON.stringify(input));
 });
 const hook = (event, input, { minutesLater = 0, env = {}, args = ["--via", "settings"] } = {}) =>

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { declineSuggestion, findSpacesTyped, openSuggestion, PLACE_RULE, READ_RULE, routingLines, spaceListBlock, suggestionNote } from "../hooks/routing.mjs";
 import { everydayRule, findSpace, placeOf } from "../hooks/spaces.mjs";
 import { identityLine } from "../hooks/team.mjs";
-import { createFakeMirabase } from "./team-fake-server.mjs";
+import { createFakeMirabase, splitNotice } from "./team-fake-server.mjs";
 
 const AMY = "mb_test_routing_amy_must_not_leak";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -248,7 +248,7 @@ test("in every case for the plugin, session start tells the agent what it needs 
 // ---------- the command and the hook ----------
 
 const node = (dir, args, env = {}, input) => new Promise((done) => {
-  const child = execFile(process.execPath, args, { cwd: dir, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: join(work, "home"), CLAUDE_PLUGIN_DATA: join(work, "data"), ...env } }, (error, stdout, stderr) => done({ code: error?.code ?? 0, stdout, stderr }));
+  const child = execFile(process.execPath, args, { cwd: dir, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: join(work, "home"), CLAUDE_PLUGIN_DATA: join(work, "data"), ...env } }, (error, stdout, stderr) => done({ code: error?.code ?? 0, ...splitNotice(stdout), stderr }));
   child.stdin.end(input === undefined ? "" : JSON.stringify(input));
 });
 const CLI = join(ROOT, "bin", "mirabase-team.mjs");

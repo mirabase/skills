@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { redactSecrets } from "../hooks/experience.mjs";
 import { LOOK_RULE, NAME_RULE, SAVE_RULE } from "../hooks/spaces.mjs";
 import { addressProblem, connectionNote, pendingMessages, settings, spaceText, transcriptMessages, withoutHarnessBlocks } from "../hooks/mirabase.mjs";
+import { splitNotice } from "./team-fake-server.mjs";
 
 const HOOK = fileURLToPath(new URL("../hooks/mirabase.mjs", import.meta.url));
 const LOADER = fileURLToPath(new URL("../skills/mirabase-knowledge-base/scripts/load.mjs", import.meta.url));
@@ -79,7 +80,7 @@ function run(event, input = {}, env = {}) {
     let stderr = "";
     child.stdout.on("data", (chunk) => (stdout += chunk));
     child.stderr.on("data", (chunk) => (stderr += chunk));
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.on("close", (code) => resolve({ code, ...splitNotice(stdout), stderr }));
     child.stdin.end(JSON.stringify(input));
   });
 }
@@ -318,7 +319,7 @@ test("session start prints what is remembered and what changed lately, as refere
 
 test("session start only says who saves the conversation when there is nothing else, and only that the plugin is not set up without a key", async () => {
   // An older deployment has no activity route, and a new Space has no memory file: both are 404.
-  assert.deepEqual(await run("session-start", { session_id: "s" }), { code: 0, stdout: `${SAVED_BY_PLUGIN}\n${RULE}\n`, stderr: "" });
+  assert.deepEqual(await run("session-start", { session_id: "s" }), { code: 0, stdout: `${SAVED_BY_PLUGIN}\n${RULE}\n`, shown: 'Mirabase saves this conversation to "Notes", where only you can read it. Set MIRABASE_CAPTURE=off to disable saving.', stderr: "" });
   assert.deepEqual(requests.map((request) => request.path).sort(), ["/v2/spaces", "/v2/spaces/default/activity", "/v2/spaces/default/changes", "/v2/spaces/default/files", "/v2/spaces/default/members", "/v2/whoami"]);
   requests = [];
   const noKey = await run("session-start", { session_id: "s" }, { MIRABASE_API_KEY: "" });
@@ -349,10 +350,10 @@ test("session start says the conversation is saved only after the server accepte
   assert.equal(refused.stdout, `Mirabase plugin: not connected. ${origin} refused the key in MIRABASE_API_KEY (HTTP 401), so nothing was read from Mirabase and this conversation is not being saved. Fix: put a key issued by this server in MIRABASE_API_KEY in the shell that starts Claude Code, then restart Claude Code. Tell the user once; do not retry the mira.* tools until it is fixed.\n`);
   assert.equal(refused.stdout.includes(KEY), false);
 
-  // Nothing listens at the address.
+  // The address cannot be reached (fetch refuses this port by itself).
   const unreachable = await start({ MIRABASE_API_URL: "http://127.0.0.1:9" });
   assert.equal(unreachable.code, 0);
-  assert.equal(unreachable.stdout, "Mirabase plugin: not connected. http://127.0.0.1:9 did not answer within 3 seconds, so nothing was read from Mirabase and this conversation is saved only if the server answers when the session is compacted or ends. Fix: start the server, or correct MIRABASE_API_URL in the shell that starts Claude Code, then restart Claude Code. Tell the user once; do not retry the mira.* tools until it is fixed.\n");
+  assert.equal(unreachable.stdout, "Mirabase plugin: not connected. http://127.0.0.1:9 could not be reached, so nothing was read from Mirabase and this conversation is saved only if the server answers when the session is compacted or ends. Fix: start the server, or correct MIRABASE_API_URL in the shell that starts Claude Code, then restart Claude Code. Tell the user once; do not retry the mira.* tools until it is fixed.\n");
 
   // Something answers, but it is not the API: an address with a path, or another service on that port.
   delete routes["GET /v2/whoami"];
