@@ -38,7 +38,7 @@ import { fileURLToPath } from "node:url";
 
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
-  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, excludeFile, fallbackPersonName, findAgent, forgetCheckout, forgetMissing, hookShimFile, isJoined, joinedCheckout,
+  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile, isJoined, joinedCheckout,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
   nearestRecord, readCheckouts, recordCheckout, releaseCheckout, removeLeftovers, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
 } from "../hooks/team.mjs";
@@ -481,11 +481,12 @@ async function joinTeam(opts) {
 // ---------- leave ----------
 
 /** One folder out: its files are put back when a write fails. */
-function leaveFolder(found) {
-  const restore = snapshot([...setupFiles(found.root), excludeFile(found.root), checkoutsFile()].filter(Boolean));
+function leaveFolder(found, options) {
+  // With --all, a folder that left just before can have handed something to this one.
+  const record = readCheckouts()[found.at] ?? found.record;
+  const restore = snapshot([...setupFiles(found.root), ...Object.values(record.linked ?? {}), excludeFile(found.root), checkoutsFile()].filter(Boolean));
   try {
-    // With --all, a folder that left just before can have handed something to this one.
-    return unassignCheckout({ ...found, record: readCheckouts()[found.at] ?? found.record });
+    return unassignCheckout({ ...found, record }, process.env, options);
   } catch (error) {
     return fail(`could not change the settings of ${found.root}, ${restore()}: ${error instanceof Error ? error.message : "error"}`);
   }
@@ -534,33 +535,30 @@ async function leave(opts) {
   for (const found of folders) {
     const { root: top, at, record } = found;
     if (typeof record.key_file === "string") keys.add(record.key_file);
-    if (!existsSync(top)) {
-      if (opts.all === true && record.replaced !== undefined) {
-        away.push(at);
-      } else {
-        forgetMissing(at);
-        say(`${top} is not there. Its entry was removed from ${checkoutsFile()}.`);
-      }
-      continue;
-    }
-    const joined = teamSettings(top);
+    const there = existsSync(top);
+    const joined = there ? teamSettings(top) : undefined;
     let result;
     try {
-      result = leaveFolder(found);
+      result = leaveFolder(found, { keepLost: opts.all === true });
     } catch (error) {
       if (opts.all !== true || !(error instanceof Failure)) throw error;
       warn(error.message);
       failed.push(top);
       continue;
     }
-    done += 1;
-    const { changed, others, restored, notRestored, handedOver } = result;
+    const { changed, others, restored, notRestored, handedOver, lost } = result;
     if (joined !== undefined) left.push(withTeam(settings(), joined));
-    say(`Left ${record.space_name === undefined ? spaceLabel(record.space) : quoted(record.space_name, 60)} (${top}).${changed.length === 0 ? "" : ` Removed from ${changed.join(", ")}.`}`);
+    if (there) done += 1;
+    else if (opts.all === true && lost.length > 0) away.push(at);
+    else {
+      const hosts = [...new Set(lost.map(({ host }) => host).filter(Boolean))];
+      say(`${top} is missing. Removed its entry from ${checkoutsFile()}${lost.length === 0 ? "" : ` and deleted your own \`mirabase\` server${hosts.length === 0 ? "" : ` (${hosts.join(", ")})`} saved there`}.`);
+    }
+    if (there) say(`Left ${record.space_name === undefined ? spaceLabel(record.space) : quoted(record.space_name, 60)} (${top}).${changed.length === 0 ? "" : ` Removed from ${changed.join(", ")}.`}`);
     if (restored.length > 0) say(`Restored your own \`mirabase\` server in ${restored.join(" and ")}.`);
     for (const { rel, host } of notRestored) say(`${rel} now has another \`mirabase\` server, so your earlier one${host === undefined ? "" : ` (${host})`} was not restored.`);
     // With --all that folder leaves in the same run and says so itself.
-    if (opts.all !== true) for (const { rel, to } of handedOver) say(`${rel} is shared with ${to}, which is still joined, so your own \`mirabase\` server won't be restored until you run \`leave\` there.`);
+    if (opts.all !== true) for (const { rel, to, own } of handedOver) say(`${rel} is shared with ${to}, which is still joined${own ? ", so your own `mirabase` server won't be restored" : ". The Mirabase entry stays"} until you run \`leave\` there.`);
     if (opts.all !== true && others.length > 0) say(`Still joined, worktrees of the same repository:\n${others.map((o) => `  ${o}`).join("\n")}`);
   }
   // Before the key goes: a session still open in the folder does not release what it was editing any more.
@@ -620,7 +618,7 @@ function sayUnusedKeys(named = new Set()) {
 }
 /** Names the folders that are not there and have a server of the user's own in this computer's record, with any key in it. */
 function sayAway() {
-  for (const [at, r] of Object.entries(readCheckouts())) if (isJoined(r) && r.replaced !== undefined && !existsSync(at)) say(`${at} is not there. Its entry stays in ${checkoutsFile()}, because your own \`mirabase\` server is saved there. When the folder is back, run \`leave\` in it. If it is gone permanently, run \`leave --dir "${at}"\`.`);
+  for (const [at, r] of Object.entries(readCheckouts())) if (isJoined(r) && r.replaced !== undefined && !existsSync(at)) say(`${at} is missing. Its entry stays in ${checkoutsFile()} because your own \`mirabase\` server is saved there. When the folder is back, run \`leave\` in it. If it is permanently gone, run \`leave --dir "${at}"\` to delete the entry and your saved server.`);
 }
 function deleteNamedKey(file) {
   if (!madeKeyFiles().includes(file)) fail(`${file} is not a key file created by \`join\` or \`init\`. Nothing was changed`);

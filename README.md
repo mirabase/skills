@@ -106,7 +106,7 @@ To remove everything from this computer, disconnect all folders first, then unin
 claude plugin uninstall mirabase@mirabase
 ```
 
-`--delete-key` deletes the key files that `join` and `init` wrote under `~/.config/mirabase/team/`, including keys for every role. Those keys still work until revoked on the server. Without `--all`, `--delete-key` deletes only the key this folder used. If a joined folder is missing, `leave --all` names it. When your own `mirabase` server is saved for it, its entry stays until you run `leave` for that folder. `team.json` is kept: it contains no keys, and `revoke` needs it. If you used Codex or hooks in the project's settings, you can delete their session state in `~/.mirabase/`.
+`--delete-key` deletes the key files that `join` and `init` wrote under `~/.config/mirabase/team/`, including keys for every role. Those keys still work until revoked on the server. Without `--all`, `--delete-key` deletes only the key this folder used. If a joined folder is missing, `leave --all` reports it. If its entry holds your own `mirabase` server and the file it was in is also gone, the entry stays. Run `leave --dir` for that folder to delete it. `team.json` is kept: it contains no keys, and `revoke` needs it. Then you can delete the session state in `~/.mirabase/`.
 
 ### Other agents that read Agent Skills
 
