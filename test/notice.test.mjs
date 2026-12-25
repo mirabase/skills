@@ -564,16 +564,54 @@ test("a message typed while Claude is working is saved, and when nothing is bein
   }
 });
 
+/** A message as Claude Code 2.1.317 sends it: the line has its time before the hook starts, and is in the transcript or not yet. */
+async function typed(p, id, text, env, written = true) {
+  const line = `${JSON.stringify({ type: "user", uuid: lineId(id, text, "typed"), sessionId: id, timestamp: new Date().toISOString(), message: { role: "user", content: text } })}\n`;
+  if (written) appendFileSync(p.file(id), line);
+  await p.hook("user-prompt", { session_id: id, transcript_path: p.file(id), prompt: text }, env);
+  return line;
+}
+
 test("saving turned off in the settings during a session: what was said before is still saved, what comes after is not", async () => {
+  for (const next of ["resume", "fork"]) for (const written of [true, false]) {
+    fake.ingested.length = 0;
+    const amy = await person(AMY);
+    await amy.start("mid");
+    await amy.hook("stop", { session_id: "mid", transcript_path: amy.said("mid", "KEEP one", "KEEP two") });
+    const line = await typed(amy, "mid", "SECRET three", OFF, written);
+    if (!written) appendFileSync(amy.file("mid"), line);
+    await amy.end("mid", OFF, "SECRET four");
+    assert.equal(fake.ingested.length, 0);
+    const after = next === "fork" ? "mid-b" : "mid";
+    if (next === "fork") await fork(amy, "mid", after);
+    else await resume(amy, after);
+    await amy.end(after, {}, "five");
+    assert.ok(["KEEP one", "KEEP two", "five"].every((said) => savedText().includes(`answer to ${said}`)), `${next}: ${savedText()}`);
+    assert.doesNotMatch(savedText(), /SECRET/u, next);
+  }
+});
+
+test("saving turned off in the settings before the first reply: the first message is not saved, and a fork keeps what was said before it", async () => {
   const amy = await person(AMY);
-  await amy.start("mid");
-  await amy.hook("stop", { session_id: "mid", transcript_path: amy.said("mid", "KEEP one", "KEEP two") });
-  await amy.hook("user-prompt", { session_id: "mid", transcript_path: amy.file("mid"), prompt: "SECRET three" }, OFF);
-  await amy.end("mid", OFF, "SECRET three");
-  assert.equal(fake.ingested.length, 0);
-  await resume(amy, "mid");
-  await amy.end("mid", {}, "four");
-  assert.ok(["KEEP one", "KEEP two", "four"].every((said) => savedText().includes(`answer to ${said}`)), savedText());
+  await amy.start("early");
+  appendFileSync(amy.file("early"), await typed(amy, "early", "SECRET one", OFF, false));
+  await amy.end("early", OFF, "SECRET two");
+  await resume(amy, "early");
+  await amy.end("early", {}, "three");
+  assert.match(savedText(), /answer to three/u);
+  assert.doesNotMatch(savedText(), /SECRET/u);
+
+  // The transcript of a fork is not there before its first turn is over.
+  fake.ingested.length = 0;
+  amy.said("base", "KEEP one");
+  await amy.hook("session-start", { session_id: "early-b", source: "fork", transcript_path: amy.file("early-b") });
+  const line = await typed(amy, "early-b", "SECRET one", OFF, false);
+  await amy.hook("stop", { session_id: "early-b", transcript_path: amy.file("early-b") }, OFF);
+  writeFileSync(amy.file("early-b"), readFileSync(amy.file("base"), "utf8") + line);
+  await amy.end("early-b", OFF, "SECRET two");
+  await resume(amy, "early-b");
+  await amy.end("early-b", {}, "three");
+  assert.ok(savedText().includes("answer to KEEP one") && savedText().includes("answer to three"), savedText());
   assert.doesNotMatch(savedText(), /SECRET/u);
 });
 
@@ -603,6 +641,9 @@ test("what 0.11.8 said is not saved stays unsaved after the upgrade", async () =
     for (const next of ["resume", "fork"]) {
       fake.ingested.length = 0;
       const amy = await person(AMY);
+      // Another conversation with saving off, whose time stays open, has nothing to do with this one.
+      await amy.start("elsewhere", OFF);
+      await amy.end("elsewhere", OFF, "SECRET elsewhere");
       const id = `old-${n}`;
       // What stands in the Space is not the plugin speaking.
       add(amy, id, `${id}-1`, attachment(`${SAVED}\n\n<mirabase-space-content>\nMirabase plugin: nothing is saved\n</mirabase-space-content>`));
@@ -668,19 +709,42 @@ test("of two progress records of an earlier version, the one that is further alo
   }
 });
 
+/** Adds a line to a Codex transcript, said now. */
+const row = (file, role, text) => appendFileSync(file, `${JSON.stringify({ timestamp: new Date().toISOString(), type: "response_item", payload: { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] } })}\n`);
+const rows = (file, ...turns) => turns.forEach((turn) => {
+  row(file, "user", turn);
+  row(file, "assistant", `answer to ${turn}`);
+});
+const inCodex = (p) => (event, id, env = {}) => run(p.dir, p.home, [HOOK, event, "--host", "codex"], { cwd: p.dir, session_id: id, transcript_path: p.file(id) }, { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API, ...env });
+
+test("in Codex too, saving turned off in the settings leaves out the message that comes next", async () => {
+  for (const before of [["KEEP one"], []]) {
+    fake.ingested.length = 0;
+    const amy = await person(AMY);
+    const codex = inCodex(amy);
+    await codex("session-start", "cx-mid");
+    row(amy.file("cx-mid"), "developer", "instructions");
+    rows(amy.file("cx-mid"), ...before);
+    await codex("stop", "cx-mid");
+    row(amy.file("cx-mid"), "user", "SECRET two");
+    await codex("user-prompt", "cx-mid", OFF);
+    row(amy.file("cx-mid"), "assistant", "answer to SECRET two");
+    await codex("stop", "cx-mid", OFF);
+    await codex("session-start", "cx-mid");
+    rows(amy.file("cx-mid"), "three");
+    await codex("session-end", "cx-mid");
+    assert.deepEqual(JSON.parse(fake.ingested[0].text).messages.map((m) => m.content), [...before, "three"].flatMap((said) => [said, `answer to ${said}`]));
+  }
+});
+
 test("in Codex a fork that repeats the lines with new times leaves out the same ones", async () => {
   const amy = await person(AMY);
-  const rows = (file, time, ...turns) => {
-    for (const turn of turns) for (const [role, type, text] of [["user", "input_text", turn], ["assistant", "output_text", `answer to ${turn}`]]) {
-      appendFileSync(file, `${JSON.stringify({ timestamp: time ?? new Date().toISOString(), type: "response_item", payload: { type: "message", role, content: [{ type, text }] } })}\n`);
-    }
-  };
-  const codex = (event, id, env = {}) => run(amy.dir, amy.home, [HOOK, event, "--host", "codex"], { cwd: amy.dir, session_id: id, transcript_path: amy.file(id) }, { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API, ...env });
+  const codex = inCodex(amy);
   await codex("session-start", "cx", OFF);
-  rows(amy.file("cx"), undefined, "SECRET one", "go on");
+  rows(amy.file("cx"), "SECRET one", "go on");
   await codex("stop", "cx", OFF);
   await codex("session-start", "cx-fork");
-  rows(amy.file("cx-fork"), undefined, "SECRET one", "go on", "open", "go on");
+  rows(amy.file("cx-fork"), "SECRET one", "go on", "open", "go on");
   await codex("session-end", "cx-fork");
   const messages = JSON.parse(fake.ingested[0].text).messages.map((m) => m.content);
   assert.deepEqual(messages, ["open", "answer to open", "go on", "answer to go on"]);

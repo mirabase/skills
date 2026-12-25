@@ -83,11 +83,29 @@ const sizeOf = (path) => {
   }
 };
 
+/**
+ * The start of a time that no session start announced: just after the last reply before `seen`, the start of the first
+ * hook that saw it. The message that this hook is about has an earlier time than the hook. While no reply is known,
+ * everything counts as said while nothing was saved: the first message of a session has none before it, and the
+ * transcript of a fork is not there yet. It is settled once there is a reply from after `seen`.
+ */
+function findStarts(record) {
+  for (const time of record.times) {
+    const seen = time[2];
+    if (seen === undefined) continue;
+    const replies = transcriptLines(record.transcript).filter(({ row }) => (row.payload ?? row.message)?.role === "assistant").map(({ row }) => Date.parse(row.timestamp));
+    const before = replies.findLast((at) => at <= seen);
+    time[0] = before === undefined ? 0 : before + 1;
+    if (replies.some((at) => at > seen)) time.length = 2;
+  }
+}
+
 /** Adds the ids of what the transcript got since it was last read. A line without a time counts as said while nothing was saved. */
 function catchUp(record) {
   const size = record.transcript ? sizeOf(record.transcript) : undefined;
   if (size === undefined || size === record.read) return;
   if (size < record.read) Object.assign(record, { read: 0, last: [] });
+  findStarts(record);
   const bytes = Buffer.alloc(size - record.read);
   const fd = openSync(record.transcript, "r");
   try {
@@ -130,12 +148,11 @@ export function followSaving(config, { sessionId, transcriptPath }, told) {
       const time = record.times.at(-1);
       const open = time !== undefined && time[1] === null;
       silent = told ?? (open || !config.capture);
-      // Claude Code gives a line its time after this hook has started, and writes it into the transcript later.
       const now = Math.floor(performance.timeOrigin);
       if (transcriptPath && transcriptPath !== record.transcript) Object.assign(record, { transcript: transcriptPath, read: 0, last: [] });
       if (silent && !open) {
-        // Also when no session start said so: saving was turned off in the settings, and this is the first hook to see it.
-        record.times.push([now, null]);
+        // Nobody said so when saving was turned off in the settings, and this is the first hook to see it: see findStarts.
+        record.times.push(told ? [now, null] : [0, null, now]);
       } else if (!silent && open) time[1] = now;
       catchUp(record);
       writeAtomic(file, record);
@@ -194,8 +211,9 @@ export function leftOut(config, transcriptPath) {
           writeAtomic(file, record);
         });
       }
-      times.push(...record.times);
       const found = record.ids.filter((id) => here.has(id));
+      // The times of another conversation say nothing about this one.
+      if (found.length > 0 || record.transcript === transcriptPath) times.push(...record.times);
       for (const id of found) left.add(id);
       if (found.length > 0 && Date.now() - statSync(file).mtimeMs > DAY_MS) utimesSync(file, new Date(), new Date());
     } catch {
