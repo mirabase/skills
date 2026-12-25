@@ -55,8 +55,8 @@ function computer(env = {}) {
   const home = join(work, `home${(n += 1)}`);
   mkdirSync(join(home, ".codex"), { recursive: true });
   writeFileSync(join(home, "me.env"), `MIRABASE_API_KEY=${KEY}\nMIRABASE_API_URL=${API}\n`, { mode: 0o600 });
-  const start = (cwd, args, input) => new Promise((done) => {
-    const child = spawn(process.execPath, args, { cwd, env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_DATA: join(home, "data"), MIRABASE_HOOK_FOREGROUND: "1", ...env } });
+  const start = (cwd, args, input, more = {}) => new Promise((done) => {
+    const child = spawn(process.execPath, args, { cwd, env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_DATA: join(home, "data"), MIRABASE_HOOK_FOREGROUND: "1", ...env, ...more } });
     let out = "";
     let err = "";
     child.stdout.on("data", (d) => (out += d));
@@ -71,7 +71,7 @@ function computer(env = {}) {
   return {
     home, team, start,
     cli: (cwd, ...args) => start(cwd, [CLI, ...args]),
-    session: (cwd) => start(cwd, [HOOK, "session-start"], { session_id: `s${(n += 1)}`, source: "startup", cwd }),
+    session: (cwd, more) => start(cwd, [HOOK, "session-start"], { session_id: `s${(n += 1)}`, source: "startup", cwd }, more),
     checkouts: () => json(team, "checkouts.json"),
     key: (space) => join(team, space, "member.env"),
     /** A repository with the two files in it, or with neither when it is `bare`. */
@@ -187,7 +187,7 @@ test("one file behind the links of two joined folders: the plugin's entry goes w
     else {
       const [goes, stays] = order === "first" ? [a, b] : [b, a];
       const left = (await pc.cli(goes, "leave")).out;
-      assert.ok(left.includes(`.mcp.json is shared with ${stays}, which is still joined`), left);
+      assert.ok(left.includes(`.mcp.json and .codex/config.toml are shared with ${stays}, which is still joined`), left);
       assert.doesNotMatch(left, /did not write/u);
       const { headersHelper } = json(at, ".mcp.json").mcpServers.mirabase;
       assert.ok(headersHelper.includes(stays) && !headersHelper.includes(goes), headersHelper);
@@ -418,8 +418,8 @@ test("a write that fails half-way: what can be put back is, and the rest is name
   asBefore(a);
 });
 
-test("a folder that never wrote the Codex section is not given it to keep", async () => {
-  // Joined with --no-codex next to one that has it.
+test("a file stays as it is for a folder that uses it and did not write into it", async () => {
+  // Joined with --no-codex next to one that has the Codex section.
   const pc = computer();
   const at = shared(pc);
   const [a, b] = ["a", "b"].map((name) => pc.repo(name, { bare: true }));
@@ -427,7 +427,7 @@ test("a folder that never wrote the Codex section is not given it to keep", asyn
   await pc.join(a);
   await pc.join(b, "col_design", "--no-codex");
   await pc.cli(a, "leave");
-  assert.equal(readFileSync(join(at, ".codex", "config.toml"), "utf8"), TOML);
+  assert.match(readFileSync(join(at, ".codex", "config.toml"), "utf8"), PLUGIN);
   assert.ok(json(at, ".mcp.json").mcpServers.mirabase.headersHelper.includes(b));
   await pc.cli(b, "leave");
   asBefore(at);
@@ -440,6 +440,9 @@ test("a folder that never wrote the Codex section is not given it to keep", asyn
   await pc.session(tree);
   assert.ok(existsSync(join(tree, ".mirabase", "agent.json")));
   assert.equal((await pc.cli(a, "leave")).code, 0);
+  assert.equal(asksFor(at), tree);
+  assert.match(readFileSync(join(at, ".codex", "config.toml"), "utf8"), PLUGIN);
+  assert.equal((await pc.cli(tree, "leave")).code, 0);
   asBefore(at);
 });
 
@@ -676,13 +679,14 @@ test("a worktree that joins by itself leaves a server of the project's own alone
   await pc.cli(tree, "leave");
   same();
 
-  // The main folder's entry, committed by mistake: it is not taken out of the worktree's copy, and is nobody's own server.
-  const copy = join(pc.home, "copy");
-  git(a, "worktree", "add", "-q", "-b", "copy", copy);
-  put(join(copy, ".mcp.json"), readFileSync(join(a, ".mcp.json"), "utf8"));
-  assert.doesNotMatch((await pc.session(copy)).out, /127\.0\.0\.1[^\n]*Tell the user/u);
-  assert.doesNotMatch((await pc.cli(copy, "leave")).out, /did not write/u);
-  assert.equal(readFileSync(join(copy, ".mcp.json"), "utf8"), readFileSync(join(a, ".mcp.json"), "utf8"));
+  // A copy of the main folder's entry is nobody's own server: it goes when the worktree leaves.
+  const copied = join(pc.home, "copy");
+  git(a, "worktree", "add", "-q", "-b", "copy", copied);
+  put(join(copied, ".mcp.json"), readFileSync(join(a, ".mcp.json"), "utf8"));
+  assert.doesNotMatch((await pc.session(copied)).out, /127\.0\.0\.1[^\n]*Tell the user/u);
+  assert.doesNotMatch((await pc.cli(copied, "leave")).out, /did not write/u);
+  assert.deepEqual(json(copied, ".mcp.json"), MCP);
+  assert.equal(asksFor(a), a);
 
   // A file that is no JSON does not keep the worktree out either.
   const broken = join(pc.home, "broken");
@@ -738,5 +742,248 @@ test("a join or a leave that is killed between two files: both join and leave go
       asBefore(a);
       assert.ok(!existsSync(join(a, ".mirabase")) && !existsSync(join(a, ".codex", "hooks.json")), `${done} ${next}`);
     }
+  }
+});
+
+// ---------- several folders, one file ----------
+
+const HOOKS = [join(".claude", "settings.local.json"), join(".codex", "hooks.json")];
+const text = (...path) => readFileSync(join(...path), "utf8");
+/** Makes all four setup files of `dir` links to those of `target`. */
+function linkAll(dir, target) {
+  link(dir, target);
+  mkdirSync(join(dir, ".claude"), { recursive: true });
+  for (const rel of HOOKS) symlinkSync(join(target, rel), join(dir, rel));
+}
+/** The folder whose key an entry of .mcp.json asks for. */
+const asksFor = (...path) => / key --dir "(.*)"$/u.exec(json(...path, ".mcp.json").mcpServers.mirabase?.headersHelper)?.[1];
+const worktree = (pc, main, name = "tree") => {
+  const dir = join(pc.home, name);
+  git(main, "worktree", "add", "-q", "-b", name, dir);
+  return dir;
+};
+
+test("a folder whose files are links into another one keeps all of them when that one leaves", async () => {
+  for (const order of ["linked last", "linked first", "a worktree that joins by itself"]) {
+    const pc = computer();
+    const a = pc.repo("a");
+    for (const rel of HOOKS) put(join(a, rel), { mine: true });
+    let b;
+    if (order === "a worktree that joins by itself") {
+      await pc.join(a);
+      b = worktree(pc, a);
+      linkAll(b, a);
+      await pc.session(b);
+    } else {
+      b = pc.repo("b", { bare: true });
+      linkAll(b, a);
+      for (const dir of order === "linked last" ? [a, b] : [b, a]) await pc.join(dir);
+    }
+    assert.ok(pc.checkouts()[b], order);
+    const left = (await pc.cli(a, "leave")).out;
+    assert.equal(asksFor(b), b, order);
+    assert.match(text(b, ".codex", "config.toml"), PLUGIN);
+    for (const rel of HOOKS) assert.match(text(b, rel), /--via settings/u, `${order} ${rel}`);
+    assert.ok([...FILES, ...HOOKS].every((rel) => left.includes(rel)) && left.includes(`shared with ${b}, which is still joined`), left);
+    assert.doesNotMatch(left, /Removed from [^\n]*(?:mcp\.json|config\.toml|settings|hooks\.json)/u);
+    const last = (await pc.cli(b, "leave")).out;
+    assert.doesNotMatch(last, /did not write/u);
+    asBefore(a);
+    for (const rel of HOOKS) assert.deepEqual(json(a, rel), { mine: true }, order);
+  }
+});
+
+test("a deleted folder whose hooks files were links: the plugin's hooks go from the files behind them", async () => {
+  const pc = computer();
+  const at = shared(pc);
+  for (const rel of HOOKS) put(join(at, rel), { mine: true });
+  const a = pc.repo("a", { bare: true });
+  linkAll(a, at);
+  await pc.join(a);
+  rmSync(a, { recursive: true });
+  const left = (await pc.cli(pc.home, "leave", "--all")).out;
+  asBefore(at);
+  for (const rel of HOOKS) {
+    assert.deepEqual(json(at, rel), { mine: true });
+    assert.ok(left.includes(join(at, rel)), left);
+  }
+});
+
+test("a .mirabase folder that is a link: the other folder's agent.json stays as it is", async () => {
+  for (const linkedFirst of [false, true]) {
+    const pc = computer();
+    const a = pc.repo("a");
+    const tree = worktree(pc, a);
+    mkdirSync(join(a, ".mirabase"), { recursive: true });
+    symlinkSync(join(a, ".mirabase"), join(tree, ".mirabase"));
+    const [first, second] = linkedFirst ? [tree, a] : [a, tree];
+    await pc.join(first);
+    const seen = files(pc.home);
+    for (const stopped of [await pc.tryJoin(second), await pc.tryAssign(second)]) {
+      assert.equal(stopped.code, 1);
+      assert.ok(stopped.err.includes(join(second, ".mirabase", "agent.json")) && stopped.err.includes(first), stopped.err);
+      assert.deepEqual(files(pc.home), seen);
+    }
+    // Both joined with an older version: the first that leaves does not empty the other's file.
+    const all = pc.checkouts();
+    put(join(pc.team, "checkouts.json"), { ...all, [second]: { ...all[first], wrote: {} } });
+    assert.equal((await pc.cli(second, "leave")).code, 0);
+    assert.equal(text(first, ".mirabase", "agent.json"), seen[join(a, ".mirabase", "agent.json")]);
+  }
+});
+
+// ---------- which hooks run ----------
+
+test("a worktree keeps the plugin's hooks after its main folder left, and they run once before", async () => {
+  for (const mode of ["join", "shared"]) {
+    const pc = computer();
+    const a = pc.repo("a");
+    if (mode === "join") await pc.join(a);
+    else assert.equal((await pc.tryAssign(a, "--settings", "shared", "--worktree-role", "member")).code, 0);
+    const tree = worktree(pc, a);
+    const first = (await pc.session(tree)).out;
+    assert.ok(existsSync(join(tree, ".mirabase", "agent.json")));
+    // Claude Code reads the main folder's settings.local.json in a worktree, and not its settings.json.
+    if (mode === "join") assert.equal(first, "");
+    else assert.match(first, /you are \S*tree/u);
+    assert.equal((await pc.session(a)).out, "");
+    // A worktree session of the desktop app has the main folder as its project, and reads both of its files.
+    assert.equal((await pc.session(tree, { CLAUDE_PROJECT_DIR: a })).out, "");
+    assert.equal((await pc.cli(a, "leave")).code, 0);
+    assert.match((await pc.session(tree)).out, /you are \S*tree/u, mode);
+    assert.match((await pc.cli(tree, "status")).out, /^hooks: plugin;/mu);
+    // The hooks written there again: the plugin's step aside again.
+    await pc.join(tree);
+    assert.equal((await pc.session(tree)).out, "");
+    assert.match((await pc.cli(tree, "status")).out, /^hooks: settings \(.*settings\.local\.json\);/mu);
+  }
+});
+
+// ---------- the plugin's own entries, in copies and from 0.11.8 ----------
+
+/** Copies the two files with servers from one folder into another. */
+const copy = (from, to) => FILES.forEach((rel) => put(join(to, rel), text(from, rel)));
+
+test("the plugin's entries copied into a worktree are the plugin's: join, assign and leave work there", async () => {
+  for (const mcp of ["helper", "env"]) for (const how of ["join", "assign", "leave --all", "main first", "worktree first"]) {
+    const pc = computer();
+    const a = pc.repo("a");
+    assert.equal((await pc.tryAssign(a, "--codex", "--mcp", mcp, "--worktree-role", "member")).code, 0);
+    const tree = worktree(pc, a);
+    copy(a, tree);
+    const name = `${mcp} ${how}`;
+    if (how === "join") await pc.join(tree);
+    else if (how === "assign") assert.equal((await pc.tryAssign(tree, "--codex", "--mcp", mcp)).code, 0, name);
+    else assert.doesNotMatch((await pc.session(tree)).out, /did not write/u);
+    let out = "";
+    if (how === "leave --all") out = (await pc.cli(pc.home, "leave", "--all")).out;
+    else for (const dir of how === "worktree first" ? [tree, a] : [a, tree]) {
+      out += (await pc.cli(dir, "leave")).out;
+      // The copy asked for the key of the folder that left.
+      if (dir === a && how === "main first" && mcp === "helper") assert.equal(asksFor(tree), tree, name);
+    }
+    assert.doesNotMatch(out, /did not write/u, name);
+    asBefore(a);
+    asBefore(tree);
+  }
+});
+
+test("a copy in a worktree that has not joined does not stop a join after leave --all", async () => {
+  const pc = computer();
+  const a = pc.repo("a");
+  await pc.join(a, "col_design", "--no-codex");
+  const tree = worktree(pc, a);
+  put(join(tree, ".mcp.json"), text(a, ".mcp.json"));
+  put(join(tree, ".codex", "config.toml"), TOML);
+  await pc.cli(pc.home, "leave", "--all");
+  await pc.join(tree);
+  assert.equal(asksFor(tree), tree);
+  await pc.cli(tree, "leave");
+  asBefore(tree);
+});
+
+test("what a person or a project wrote in a worktree stays, also when it says the same", async () => {
+  const pc = computer();
+  const same = { mcpServers: { mirabase: { type: "http", url: `${API}/mcp`, headers: { Authorization: "Bearer ${MIRABASE_API_KEY}" } } } };
+  const section = `[mcp_servers.mirabase]\nurl = "${API}/mcp"\nbearer_token_env_var = "MIRABASE_API_KEY"\n`;
+  const a = pc.repo("a");
+  // On a branch of the project, the two servers are committed.
+  const tree = worktree(pc, a);
+  put(join(tree, ".mcp.json"), same);
+  put(join(tree, ".codex", "config.toml"), section);
+  git(tree, "add", "-f", ...FILES);
+  git(tree, "commit", "-qm", "servers");
+  assert.equal((await pc.tryAssign(a, "--codex", "--mcp", "env", "--worktree-role", "member")).code, 0);
+  assert.equal((await pc.tryAssign(tree, "--codex", "--mcp", "env")).code, 1);
+  await pc.session(tree);
+  await pc.cli(a, "leave");
+  await pc.cli(tree, "leave");
+  assert.equal(git(tree, "status", "--short"), "");
+  // An entry of the plugin that was sent to another server by hand, in the folder, in a copy and after leaving.
+  await pc.join(a);
+  const entry = json(a, ".mcp.json");
+  entry.mcpServers.mirabase.url = "https://own.example/mcp";
+  for (const dir of [a, tree]) put(join(dir, ".mcp.json"), entry);
+  for (const command of ["join", "leave", "join"]) {
+    for (const dir of [a, tree]) {
+      if (command === "join") assert.match((await pc.tryJoin(dir)).err, /own\.example/u);
+      else if (dir === a) assert.match((await pc.cli(dir, "leave")).out, /own\.example/u);
+      assert.deepEqual(json(dir, ".mcp.json"), entry, command);
+    }
+  }
+});
+
+test("what 0.11.8 left when it was assigned again without Codex or with --mcp none goes at leave", async () => {
+  const hooks = { hooks: { Stop: [{ hooks: [{ type: "command", command: 'node "/x/mirabase-hook.mjs" "/x/hooks/mirabase.mjs" stop --host codex --via settings', timeout: 10 }] }] } };
+  for (const mcp of ["helper", "env"]) for (const how of ["leave", "join"]) {
+    const pc = computer();
+    const a = pc.repo("a");
+    released(pc, a, { mcp });
+    put(join(a, ".git", "info", "exclude"), ".mirabase/\n/.mcp.json\n/.codex/config.toml\n/.codex/hooks.json\n");
+    put(join(a, ".codex", "hooks.json"), hooks);
+    put(join(a, ".mirabase", "agent.json"), { ...json(a, ".mirabase", "agent.json"), mcp: "none", codex: false });
+    if (how === "join") await pc.join(a);
+    assert.doesNotMatch((await pc.cli(a, "leave")).out, /did not write/u, mcp);
+    asBefore(a);
+    assert.ok(!existsSync(join(a, ".codex", "hooks.json")));
+  }
+  // Nothing says that it wrote this one.
+  const pc = computer();
+  const a = pc.repo("a");
+  released(pc, a, { mcp: "env", codex: false });
+  put(join(a, ".mirabase", "agent.json"), { ...json(a, ".mirabase", "agent.json"), mcp: "none" });
+  const own = text(a, ".mcp.json");
+  assert.match((await pc.cli(a, "leave")).out, /did not write/u);
+  assert.equal(text(a, ".mcp.json"), own);
+});
+
+// ---------- smaller ones ----------
+
+test("an assign that fails half-way puts everything back", async () => {
+  const pc = computer();
+  const a = pc.repo("a");
+  put(join(a, ".claude", "settings.local.json"), '{\n  // mine\n  "a": 1\n}\n');
+  const seen = files(pc.home);
+  const stopped = await pc.tryAssign(a, "--codex");
+  assert.equal(stopped.code, 1);
+  assert.match(stopped.err, /not valid JSON/u);
+  assert.match(stopped.err, /everything was put back/u);
+  assert.deepEqual(files(pc.home), seen);
+  assert.match((await pc.cli(a, "status")).out, /not part of a team/u);
+});
+
+test("servers on one line of config.toml without a `mirabase`: the message says that, and leave has nothing to say", async () => {
+  for (const line of ['mcp_servers = { gh = { url = "https://own.example/mcp" } }', 'mcp_servers = { gh = { command = "mirabase", env = { mirabase = "1" } } }']) {
+    const pc = computer();
+    const toml = `model = "x"\n${line}\n`;
+    const a = pc.repo("a", { toml });
+    for (const stopped of [await pc.tryJoin(a), await pc.tryAssign(a, "--codex")]) {
+      assert.equal(stopped.code, 1);
+      assert.match(stopped.err, /Nothing was changed\. Line 2 of [^\n]*config\.toml/u);
+      assert.doesNotMatch(stopped.err, /did not write|Rename or remove|own\.example/u);
+    }
+    await pc.join(a, "col_design", "--no-codex");
+    assert.doesNotMatch((await pc.cli(a, "leave")).out, /config\.toml/u);
+    assert.equal(text(a, ".codex", "config.toml"), toml);
   }
 });

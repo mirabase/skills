@@ -1168,11 +1168,11 @@ async function main(event, args, preset) {
   }
   const found = team.trustedAgent(where);
   const trusted = found !== undefined && !found.untrusted;
-  // The hooks are written into the project's settings when the team was set up; the plugin's own copy then steps aside
-  // while that copy can run, so each event runs once. A settings copy left behind after the team was removed, or one in
-  // a checkout this machine never assigned, steps aside the other way.
+  // The hooks can be in the project's settings too (see assignCheckout); the plugin's own copy then steps aside where that
+  // copy runs, so each event runs once. A settings copy left behind after the team was removed, or one in a checkout this
+  // machine never assigned, steps aside the other way.
   bringRecords(config);
-  if (trusted && team.settingsHooksRun(found) && !viaSettings) return;
+  if (trusted && !viaSettings && team.settingsWithHook(found.root, event, host) !== undefined) return;
   if (!trusted && viaSettings) return;
   config = withTeam(config, where, host);
   // Every request of this hook shares one time budget, below the host's timeout. (A save runs in a process of its own.)

@@ -32,15 +32,15 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
-  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile, isJoined, joinedCheckout,
+  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile, isJoined, joinedCheckout, joinedFolders,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
-  nearestRecord, readCheckouts, recordCheckout, releaseCheckout, refuseOwnServers, removeLeftovers, serverPlace, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
+  nearestRecord, readCheckouts, recordCheckout, releaseCheckout, refuseOwnServers, removeLeftovers, serverPlace, settingsWithHook, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
 } from "../hooks/team.mjs";
 import { declineSuggestion, findSpacesTyped, readersOf } from "../hooks/routing.mjs";
 import { captureLine, findSpace, nameOf, placeOf } from "../hooks/spaces.mjs";
@@ -166,9 +166,9 @@ const spaceRef = (space) => (/^(ext:|default$|[a-z]{2,5}_[A-Za-z0-9]+$)/u.test(s
 
 async function init(opts) {
   if (typeof opts.space !== "string") fail("--space <Space id or ext:<your id>> is required");
-  // It ends with `assign`: what stops that one stops this before it creates keys.
-  if (opts["no-assign"] !== true) orFail(() => refuseOwnServers(resolve(typeof opts.dir === "string" ? opts.dir : process.cwd()), [...(opts.mcp === "none" ? [] : ["mcp"]), ...(opts.codex === true ? ["codex"] : [])], false));
   const apiUrl = apiUrlOf(opts);
+  // It ends with `assign`: what stops that one stops this before it creates keys.
+  if (opts["no-assign"] !== true) orFail(() => refuseOwnServers(resolve(typeof opts.dir === "string" ? opts.dir : process.cwd()), [...(opts.mcp === "none" ? [] : ["mcp"]), ...(opts.codex === true ? ["codex"] : [])], false, [apiUrl]));
   const key = adminKey(opts);
   const roles = String(typeof opts.roles === "string" ? opts.roles : "lead,worker,reviewer,reader").split(",").map((r) => r.trim()).filter(Boolean);
   for (const role of roles) if (ROLES[role] === undefined) fail(`unknown role ${role}; the roles are ${Object.keys(ROLES).join(", ")}`);
@@ -423,6 +423,16 @@ function snapshot(files) {
   };
 }
 
+/** Runs `step`, which changes some of `files`. When it fails they are put back, and `what` says what could not be done. */
+function orPutBack(files, what, step) {
+  const restore = snapshot(files.filter(Boolean));
+  try {
+    return step();
+  } catch (error) {
+    return fail(`${what}, ${restore()}: ${error instanceof Error ? error.message : "error"}`);
+  }
+}
+
 const codexInstalled = () => existsSync(join(process.env.CODEX_HOME || join(homedir(), ".codex"))) || (process.env.PATH ?? "").split(delimiter).some((dir) => dir !== "" && existsSync(join(dir, "codex")));
 
 /** Connects this folder to one Space with a person's own key: checks first, then writes, then says who, where and what. */
@@ -440,12 +450,13 @@ async function joinTeam(opts) {
 
   const codex = opts["no-codex"] !== true && codexInstalled();
   orFail(checkoutsToChange);
-  orFail(() => refuseOwnServers(dir, ["mcp", ...(codex ? ["codex"] : [])], true));
-  removeOldKeyCopies();
   const files = typeof opts["key-file"] === "string" ? [resolve(opts["key-file"])] : storedKeyFiles();
   if (files.length === 0) fail("--key-file <your key file> is needed: the file with MIRABASE_API_KEY=… that you were given (chmod 600)");
+  const keys = files.map(readKeySettings);
+  orFail(() => refuseOwnServers(dir, ["mcp", ...(codex ? ["codex"] : [])], true, keys.map((from) => apiUrlOf(opts, undefined, from.apiUrl))));
+  removeOldKeyCopies();
   const found = [];
-  for (const file of files) found.push(await connect(readKeySettings(file), opts));
+  for (const from of keys) found.push(await connect(from, opts));
   const { space, from } = await chooseSpace(found, opts, dir);
   const read = await api(from.apiUrl, from.key, "GET", `/v2/spaces/${encodeURIComponent(space.id)}/tree?path=%2F&limit=1`);
   if (!read.ok) fail(`${nameOf(space)} could not be read with this key (${explain(read)})`);
@@ -453,17 +464,12 @@ async function joinTeam(opts) {
   const { person, unnamed } = await choosePerson(from.who, opts);
 
   const keyFile = roleKeyFile(space.id, MEMBER_ROLE);
-  const local = [AGENT_FILE, ".mcp.json", join(".claude", "settings.local.json"), join(".codex", "config.toml"), join(".codex", "hooks.json")].map((rel) => join(dir, rel));
-  const restore = snapshot([...local, excludeFile(dir), keyFile, personFile(), checkoutsFile(), hookShimFile()].filter(Boolean));
   const earlierKey = joinedCheckout(dir)?.record?.key_file;
-  let result;
-  try {
+  const result = orPutBack([...setupFiles(dir), excludeFile(dir), keyFile, personFile(), checkoutsFile(), hookShimFile()], "could not write the settings", () => {
     writeSecretFile(keyFile, `MIRABASE_API_KEY=${from.key}\nMIRABASE_API_URL=${from.apiUrl}\nMIRABASE_SPACE=${space.id}\n`);
     if (!unnamed) savePersonName(from.who.principal.id, person);
-    result = assignCheckout({ dir, space: space.id, spaceName: spaceName(space), role: MEMBER_ROLE, person, apiUrl: from.apiUrl, keyFile, hooks: opts.hooks === "plugin" ? "plugin" : "settings", mcp: "helper", codex });
-  } catch (error) {
-    fail(`could not write the settings, ${restore()}: ${error instanceof Error ? error.message : "error"}`);
-  }
+    return assignCheckout({ dir, space: space.id, spaceName: spaceName(space), role: MEMBER_ROLE, person, apiUrl: from.apiUrl, keyFile, hooks: opts.hooks === "plugin" ? "plugin" : "settings", mcp: "helper", codex });
+  });
 
   const readers = members.rows?.length;
   // Such a member cannot write the notes that others look at: they lie outside the folder.
@@ -483,16 +489,12 @@ async function joinTeam(opts) {
 
 // ---------- leave ----------
 
-/** One folder out: its files are put back when a write fails. */
-function leaveFolder(found) {
+/** One folder out: its files are put back when a write fails. `before` as in unassignCheckout. */
+function leaveFolder(found, before) {
   // With --all, a worktree that left just before can have handed its lines of info/exclude to this one.
   const record = readCheckouts()[found.at] ?? found.record;
-  const restore = snapshot([...setupFiles(found.root), ...Object.values(record.linked ?? {}), excludeFile(found.root), checkoutsFile()].filter(Boolean));
-  try {
-    return unassignCheckout({ ...found, record });
-  } catch (error) {
-    return fail(`could not change the settings of ${found.root}, ${restore()}: ${error instanceof Error ? error.message : "error"}`);
-  }
+  return orPutBack([...setupFiles(found.root), ...Object.values(record.linked ?? {}), excludeFile(found.root), checkoutsFile()], `could not change the settings of ${found.root}`,
+    () => unassignCheckout({ ...found, record }, process.env, before));
 }
 
 /**
@@ -526,6 +528,7 @@ async function leave(opts) {
     }
     folders = [found];
   }
+  const before = joinedFolders();
   const keys = new Set();
   const left = [];
   const failed = [];
@@ -537,7 +540,7 @@ async function leave(opts) {
     const joined = there ? teamSettings(top) : undefined;
     let result;
     try {
-      result = leaveFolder(found);
+      result = leaveFolder(found, before);
     } catch (error) {
       if (opts.all !== true || !(error instanceof Failure)) throw error;
       warn(error.message);
@@ -552,7 +555,10 @@ async function leave(opts) {
     } else say(`${top} is missing. Removed its entry from ${[checkoutsFile(), ...changed].join(" and ")}.`);
     for (const server of own) say(`${serverPlace(server.rel, server)} still has a \`mirabase\` server that this plugin did not write or that was edited afterward. It was left unchanged.`);
     // With --all that folder leaves in the same run and says so itself.
-    if (opts.all !== true) for (const { rel, to } of shared) say(`${rel} is shared with ${to}, which is still joined. The Mirabase entry stays until you run \`leave\` there.`);
+    if (opts.all !== true) for (const to of new Set(shared.map((s) => s.to))) {
+      const rels = shared.filter((s) => s.to === to).map((s) => s.rel);
+      say(rels.length === 1 ? `${rels[0]} is shared with ${to}, which is still joined. The Mirabase entry stays until you run \`leave\` there.` : `${rels.slice(0, -1).join(", ")} and ${rels.at(-1)} are shared with ${to}, which is still joined. The Mirabase entries stay until you run \`leave\` there.`);
+    }
     if (opts.all !== true && others.length > 0) say(`Still joined, worktrees of the same repository:\n${others.map((o) => `  ${o}`).join("\n")}`);
   }
   // Before the key goes: a session still open in the folder does not release what it was editing any more.
@@ -657,13 +663,16 @@ function assign(opts) {
   const missing = keyFileProblem(usedKeyFile);
   if (missing !== undefined) fail(`${role}: ${missing} (${usedKeyFile}); nothing was changed. Run \`${SELF} init\` or \`rotate --role ${role}\`, or \`${SELF} join --key-file <file>\` with a key of your own`);
   const before = trustedAgent(dir);
-  const result = orFail(() => assignCheckout({
+  const mcp = ["helper", "env", "none"].includes(opts.mcp) ? opts.mcp : "helper";
+  orFail(() => refuseOwnServers(dir, [...(mcp === "none" ? [] : ["mcp"]), ...(opts.codex === true ? ["codex"] : [])], false, [apiUrl]));
+  const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: dir, encoding: "utf8" }).stdout?.trim() || dir;
+  const result = orPutBack([...setupFiles(top), excludeFile(dir), checkoutsFile(), hookShimFile()], "could not write the settings", () => assignCheckout({
     dir, space: known.space, role, apiUrl,
     name: typeof opts.name === "string" ? opts.name : undefined,
     keyFile,
     hooks: opts.hooks === "plugin" ? "plugin" : "settings",
     settings: settingsMode,
-    mcp: ["helper", "env", "none"].includes(opts.mcp) ? opts.mcp : "helper",
+    mcp,
     codex: opts.codex === true,
     worktreeHook: opts["worktree-hook"] === true,
     worktreeRole: typeof opts["worktree-role"] === "string" ? opts["worktree-role"] : undefined,
@@ -779,7 +788,8 @@ async function status(opts) {
   const a = { ...found.agent, ...found.record };
   say(`checkout: ${found.root}`);
   say(`instance: ${a.instance} (role ${a.role}) in Space ${spaceLabel(a.space, a.space_name)} at ${a.api_url}`);
-  say(`hooks: ${a.hooks ?? "settings"}${a.settings_file ? ` (.claude/${a.settings_file})` : ""}; MCP: ${a.mcp ?? "helper"}${a.codex ? "; Codex files written" : ""}`);
+  const hooksIn = settingsWithHook(found.root, "session-start");
+  say(`hooks: ${hooksIn === undefined ? "plugin" : `settings (${hooksIn.startsWith(join(found.root, sep)) ? relative(found.root, hooksIn) : hooksIn})`}; MCP: ${a.mcp ?? "helper"}${a.codex ? "; Codex files written" : ""}`);
   const file = a.key_file ?? roleKeyFile(a.space, a.role);
   const problem = keyFileProblem(file);
   say(`key file: ${file} (${problem ?? "ok, mode 600"})`);

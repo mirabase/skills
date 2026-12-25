@@ -823,14 +823,16 @@ test("S19 settings hooks survive a plugin update", async (t) => {
   const dir = join(work, "updated-wt");
   sh(repo, "git", ["worktree", "add", "-q", "-b", "updated", dir]);
   await cli(["assign", "--role", "worker", "--space", SPACE, "--dir", dir, "--api-url", API]);
-  const agentFile = join(dir, ".mirabase", "agent.json");
-  const agent = JSON.parse(readFileSync(agentFile, "utf8"));
   const gone = join(work, "old-plugin", "hooks", "mirabase.mjs");
-  writeFileSync(agentFile, JSON.stringify({ ...agent, hook_target: gone }));
+  // The worktree's own settings and the main folder's, which Claude Code reads there too, name the old copy.
+  const settings = [dir, repo].map((top) => join(top, ".claude", "settings.local.json"));
+  const written = settings.map((file) => readFileSync(file, "utf8"));
+  settings.forEach((file, i) => writeFileSync(file, written[i].replaceAll(HOOK, gone)));
   const shim = join(teamHome, "bin", "mirabase-hook.mjs");
   const viaShim = await runNode([shim, gone, "session-start", "--via", "settings"], { input: { session_id: "upd1", cwd: dir } });
   await t.test("the stable entry point exits 0 quietly when the plugin copy it names is gone", () => assert.ok(viaShim.code === 0 && viaShim.stdout === "" && viaShim.stderr === "", viaShim.stderr));
   const viaPlugin = await runNode([HOOK, "session-start"], { input: { session_id: "sessUPD2", cwd: dir } });
+  settings.forEach((file, i) => writeFileSync(file, written[i]));
   await t.test("the installed plugin's own hook then runs the team session instead of stepping aside", () => assert.match(viaPlugin.stdout, /you are worker@updated-wt/u));
   const live = await runNode([shim, HOOK, "session-start", "--via", "settings"], { input: { session_id: "sessUPD3", cwd: repo } });
   await t.test("with the copy present, the entry point runs it", () => assert.match(live.stdout, /you are worker@demo-repo/u));

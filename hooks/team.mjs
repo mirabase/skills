@@ -2180,18 +2180,30 @@ function cutCodexServer(text) {
 }
 
 /**
- * The line of a config.toml that defines `mcp_servers.mirabase` in a form cutCodexServer does not find: inline or with
- * dots. A section written next to it would make the file invalid. Undefined when there is none.
+ * Where a config.toml defines `mcp_servers.mirabase` in a form cutCodexServer does not find, inline or with dots:
+ * `{ line, named: true }`. A section written next to it would make the file invalid, and so it would next to an inline
+ * table with every server: `named` says whether one of them is `mirabase`. Undefined when there is neither.
  */
 function inlineCodexServer(text) {
   let table = "";
   for (const [i, line] of String(text ?? "").split("\n").entries()) {
     const header = /^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$/u.exec(line);
     if (header) table = header[1].trim();
-    else if (table === "" && /^\s*["']?mcp_servers["']?\s*(?:=|\.\s*["']?mirabase["']?\s*[.=])/u.test(line)) return i + 1;
-    else if (/^["']?mcp_servers["']?$/u.test(table) && /^\s*["']?mirabase["']?\s*[.=]/u.test(line)) return i + 1;
+    else if (table === "" && /^\s*["']?mcp_servers["']?\s*=/u.test(line)) return { line: i + 1, named: /[{,]\s*["']?mirabase["']?\s*[.=]/u.test(outerKeys(line)) };
+    else if (table === "" && /^\s*["']?mcp_servers["']?\s*\.\s*["']?mirabase["']?\s*[.=]/u.test(line)) return { line: i + 1, named: true };
+    else if (/^["']?mcp_servers["']?$/u.test(table) && /^\s*["']?mirabase["']?\s*[.=]/u.test(line)) return { line: i + 1, named: true };
   }
   return undefined;
+}
+
+/** An inline table without its values that are texts or tables. */
+function outerKeys(line) {
+  let text = line.replace(/=\s*(?:"(?:\\.|[^"\\])*"|'[^']*')/gu, "=");
+  for (let before = ""; before !== text;) {
+    before = text;
+    text = text.replace(/(=\s*)\{[^{}]*\}(?=\s*[,}])/gu, "$1");
+  }
+  return text;
 }
 
 /** Takes the comments and empty lines off the end of a section. */
@@ -2218,58 +2230,104 @@ const mcpEntry = (mode, apiUrl, shim, top) => ({
   ...(mode === "env" ? { headers: { Authorization: "Bearer ${MIRABASE_API_KEY}" } } : { headersHelper: `node ${quote(shim)} key --dir ${quote(realOf(top))}` }),
 });
 
-/** The setup files that hold a `mirabase` server. */
+/** The setup files that hold a `mirabase` server, and those that hold hooks. */
 const SERVER_FILES = { mcp: ".mcp.json", codex: ".codex/config.toml" };
+const HOOK_FILES = [".claude/settings.local.json", ".claude/settings.json", ".codex/hooks.json"];
+const WRITTEN_FILES = [...Object.values(SERVER_FILES), ...HOOK_FILES];
+
+/** The files of a checkout that `assignCheckout` and `unassignCheckout` may change: what a caller remembers to put back. */
+export const setupFiles = (top) => [AGENT_FILE, ...WRITTEN_FILES].map((rel) => join(top, rel));
 
 /**
- * The folders joined on this computer, as joinedCheckout returns them. `known` is one of them that may have moved, or
- * one with an agent.json that is not in the record.
+ * The folders joined on this computer, as joinedCheckout returns them, each with what this tool `wrote` there. `known` is
+ * one of them that may have moved, or one with an agent.json that is not in the record.
  */
-const joinedFolders = (env, known) => [
+export const joinedFolders = (env = process.env, known = undefined) => [
   ...Object.entries(readCheckouts(env)).filter(([at, r]) => isJoined(r) && at !== known?.at).map(([at, record]) => ({ root: at, at, record })),
   ...(known === undefined ? [] : [known.untrusted ? { root: known.root, at: realOf(known.root), record: { api_url: known.agent.api_url } } : known]),
-];
+].map((folder) => ({ ...folder, wrote: wroteOf(folder, env) }));
 
 /**
- * The servers this tool wrote into a joined folder's files, `{ mcp, codex }`, each a list with the latest first: a join
- * that was cut off can have left the one before. The record of 0.11.8 does not say; its agent.json does.
+ * The servers this tool wrote into a joined folder's files, `{ mcp, codex }`, each a list: a join that was cut off can
+ * have left the one before. The record of 0.11.8 does not say. Its agent.json names what the last `assign` wrote; what an
+ * earlier one left shows in the exclude line and in the Codex hooks written with it.
  */
 function wroteOf({ root, at, record }, env) {
   if (record.wrote !== undefined) return record.wrote;
-  const agent = readJsonFile(join(root, AGENT_FILE));
-  const mode = agent === undefined ? "helper" : agent.mcp;
+  const { mcp, codex } = readJsonFile(join(root, AGENT_FILE)) ?? {};
+  const exclude = mcp === "none" ? excludeFile(root) : undefined;
+  const earlier = exclude !== undefined && existsSync(exclude) && readFileSync(exclude, "utf8").split("\n").includes("/.mcp.json") && !tracked(root, ".mcp.json");
   return {
-    ...(["env", "helper"].includes(mode) ? { mcp: [mcpEntry(mode, record.api_url, hookShimFile(env), at)] } : {}),
-    ...(agent?.codex === true ? { codex: [codexSection(record.api_url)] } : {}),
+    mcp: ["helper", ...(mcp === "env" || earlier ? ["env"] : [])].map((mode) => mcpEntry(mode, record.api_url, hookShimFile(env), at)),
+    ...(codex === true || hookCommands(join(root, ".codex", "hooks.json")).length > 0 ? { codex: [codexSection(record.api_url)] } : {}),
   };
 }
 
-/** The real file with a folder's server. The record keeps the one behind a link, for when the folder is gone. */
-const serverFile = ({ root, record }, kind) => (existsSync(root) ? undefined : record.linked?.[kind]) ?? targetOf(join(root, SERVER_FILES[kind]));
+/** The real path of a folder's setup file. The record keeps the one behind a link, for when the folder is gone. */
+const fileOf = ({ root, record }, rel) => (existsSync(root) ? undefined : record.linked?.[rel]) ?? targetOf(join(root, rel));
 
-/** The joined folders that wrote a server into `file`. */
-const writersOf = (folders, kind, file, env) => folders.filter((f) => wroteOf(f, env)[kind] !== undefined && serverFile(f, kind) === file);
+/** The git folder that all worktrees of a repository share, read without starting git: a hook asks on every event. */
+function sharedGit(root) {
+  const at = join(root, ".git");
+  try {
+    if (statSync(at).isDirectory()) return realOf(at);
+    const own = resolve(root, /^gitdir: (.+)$/mu.exec(readFileSync(at, "utf8"))[1]);
+    return realOf(resolve(own, readFileSync(join(own, "commondir"), "utf8").trim()));
+  } catch {
+    return undefined;
+  }
+}
+const repoOf = ({ root, record }) => sharedGit(root) ?? (record.repo === undefined ? undefined : realOf(record.repo));
+const sameRepo = (a, b) => repoOf(a) !== undefined && repoOf(a) === repoOf(b);
 
-/** Whether one of these folders wrote exactly this server. Anything changed or added makes it the user's. */
-const wroteIt = (folders, kind, server, env) => folders.some((f) => wroteOf(f, env)[kind]?.some((wrote) => isDeepStrictEqual(wrote, server)));
+/** The other joined folders that use `file` too: it is their own, or behind one of their links. */
+const usersOf = (folders, top, file) => folders.filter(({ root }) => realOf(root) !== realOf(top) && existsSync(root) && setupFiles(root).some((path) => targetOf(path) === file));
+
+/** The folder whose key an entry of this tool asks for, or undefined. */
+function helperFolder(server, env) {
+  const start = `node ${quote(hookShimFile(env))} key --dir `;
+  const helper = server?.headersHelper;
+  if (typeof helper !== "string" || !helper.startsWith(start)) return undefined;
+  const at = helper.slice(start.length + 1, -1).replace(/\\(["\\$`])/gu, "$1");
+  return quote(at) === helper.slice(start.length) ? at : undefined;
+}
+
+/** Whether the last commit of a folder has this server: then it is the project's. */
+function committed({ root }, kind, server) {
+  const text = git(root, ["show", `HEAD:./${SERVER_FILES[kind]}`]);
+  try {
+    return isDeepStrictEqual(kind === "mcp" ? JSON.parse(text).mcpServers.mirabase : cutCodexServer(text).section, server);
+  } catch {
+    return false;
+  }
+}
 
 /**
- * Whether this tool wrote `server`, which is in `file`. A `headersHelper` names its folder, so it is known in a copy of
- * the file too.
+ * Whether this tool wrote `server`, which is in `folder`'s file, and nobody changed it. An entry that asks for a folder's
+ * key is known wherever it was copied to, as long as its address is that folder's (or, when that one is not joined, one
+ * of the others'). The other forms can also be a person's: they count in the file they were written into and in copies
+ * within worktrees of that repository.
  */
-const isOurs = (folders, kind, file, server, env) => wroteIt(server?.headersHelper === undefined ? writersOf(folders, kind, file, env) : folders, kind, server, env);
+function isOurs(folders, folder, kind, server, env) {
+  const at = kind === "mcp" ? helperFolder(server, env) : undefined;
+  if (at !== undefined) {
+    const named = folders.filter((f) => f.at === at);
+    return (named.length > 0 ? named : folders).flatMap((f) => [`${f.record.api_url}/mcp`, ...(f.wrote.mcp ?? []).map(({ url }) => url)])
+      .some((url) => isDeepStrictEqual(server, { type: "http", url, headersHelper: server.headersHelper }));
+  }
+  const file = fileOf(folder, SERVER_FILES[kind]);
+  const writers = folders.filter((f) => f.wrote[kind]?.some((wrote) => isDeepStrictEqual(wrote, server)));
+  return writers.some((f) => fileOf(f, SERVER_FILES[kind]) === file) || (writers.some((f) => sameRepo(f, folder)) && !committed(folder, kind, server));
+}
+
+/** The server a joined folder has in its file. */
+const serverOf = (folder, kind, env) => (kind === "mcp" ? mcpEntry(readJsonFile(join(folder.root, AGENT_FILE))?.mcp, folder.record.api_url, hookShimFile(env), folder.at) : codexSection(folder.record.api_url));
 
 /** The other joined folder that a setup file of this one belongs to, because it is a link to that folder's own, or undefined. */
 function linkedCheckout(top, rel, env) {
   const target = targetOf(join(top, rel));
   return Object.entries(readCheckouts(env)).find(([dir, r]) => isJoined(r) && dir !== realOf(top) && setupFiles(dir).includes(target))?.[0];
 }
-
-/** Whether a setup file is behind a link and another joined folder uses it too: it stays as it is. */
-const inUse = (top, rel, env) => {
-  const target = targetOf(join(top, rel));
-  return target !== join(realOf(top), rel) && Object.entries(readCheckouts(env)).some(([dir, r]) => isJoined(r) && dir !== realOf(top) && targetOf(join(dir, rel)) === target);
-};
 
 /** What joinedCheckout finds for exactly this folder, not for one above it. */
 function checkoutAt(top, env) {
@@ -2278,31 +2336,43 @@ function checkoutAt(top, env) {
 }
 
 /**
- * The `mirabase` servers this tool did not write, as `{ kind, rel, line, host }`, in the files a join would write: not in
- * one that is a link into another joined folder.
+ * What stops a join in the files it would write, as `{ kind, rel, line, host, closed }`: a `mirabase` server this tool did
+ * not write, or (`closed`) a list of servers that takes no other. Not in a file that is a link into another joined
+ * folder. `addresses` are those it can be about to join.
  */
-function ownServers(top, kinds, env) {
-  const folders = joinedFolders(env, checkoutAt(top, env));
-  return kinds.map((kind) => ({ kind, rel: SERVER_FILES[kind], file: targetOf(join(top, SERVER_FILES[kind])) }))
+function ownServers(top, kinds, env, addresses) {
+  const folder = checkoutAt(top, env) ?? { root: top, at: realOf(top), record: { wrote: { mcp: addresses.map((apiUrl) => mcpEntry("helper", apiUrl, hookShimFile(env), top)) } } };
+  const folders = joinedFolders(env, folder);
+  return kinds.map((kind) => ({ kind, rel: SERVER_FILES[kind] }))
     .filter(({ rel }) => linkedCheckout(top, rel, env) === undefined)
-    .map((at) => ({ ...at, ...readServer(at.kind, at.file) }))
-    .filter(({ kind, file, here }) => here !== undefined && !isOurs(folders, kind, file, here, env))
-    .map(({ kind, rel, line, host }) => ({ kind, rel, line, host }));
+    .map((at) => ({ ...at, ...readServer(at.kind, targetOf(join(top, at.rel))) }))
+    .filter(({ kind, here, closed }) => closed || (here !== undefined && !isOurs(folders, { root: top, record: {} }, kind, here, env)))
+    .map(({ kind, rel, line, host, closed }) => ({ kind, rel, line, host, closed }));
 }
 
 /** A file with a server in it, for a message: never a key. */
 export const serverPlace = (file, { line, host }) => `${file}${line === undefined ? "" : `, line ${line}`}${host === undefined ? "" : ` (${host})`}`;
 
-/** Stops a join (`joining`) or an assign that would have to replace a `mirabase` server of the user's own. */
-export function refuseOwnServers(dir, kinds, joining, env = process.env) {
+/**
+ * Stops a join (`joining`) or an assign that would have to replace a `mirabase` server of the user's own, or the
+ * agent.json of another folder. `addresses` as in ownServers.
+ */
+export function refuseOwnServers(dir, kinds, joining, addresses, env = process.env) {
   const top = git(dir, ["rev-parse", "--show-toplevel"]) || dir;
-  const own = ownServers(top, kinds, env);
-  if (own.length === 0) return;
+  const agent = join(top, AGENT_FILE);
+  const [other] = usersOf(joinedFolders(env, checkoutAt(top, env)), top, targetOf(agent));
+  if (other !== undefined) throw new Error(`${agent} is the same file used by ${other.root}, which is already joined. Each folder needs its own \`.mirabase\` folder, so nothing was changed. Remove the link, then run the command again.`);
+  const all = ownServers(top, kinds, env, addresses);
+  if (all.length === 0) return;
+  const own = all.filter(({ closed }) => !closed);
   const instead = {
     mcp: joining ? "" : " To leave .mcp.json unchanged, add `--mcp none`.",
     codex: joining ? " To leave Codex files unchanged, add `--no-codex`." : " To leave Codex files unchanged, omit `--codex`.",
   };
-  throw new Error(`Nothing was changed. These files contain a \`mirabase\` server that this plugin did not write or that was edited afterward:\n${own.map((s) => `  ${serverPlace(join(top, s.rel), s)}`).join("\n")}\nRename or remove that server, then run the command again.${own.map(({ kind }) => instead[kind]).join("")}`);
+  throw new Error(["Nothing was changed.",
+    ...(own.length === 0 ? [] : [`These files contain a \`mirabase\` server that this plugin did not write or that was edited afterward:\n${own.map((s) => `  ${serverPlace(join(top, s.rel), s)}`).join("\n")}\nRename or remove that server, then run the command again.`]),
+    ...all.filter(({ closed }) => closed).map(({ rel, line }) => `Line ${line} of ${join(top, rel)} defines all MCP servers on one line, so Mirabase cannot be added. Give each server its own \`[mcp_servers.<name>]\` section, then run the command again.`),
+  ].join(" ") + all.map(({ kind }) => instead[kind]).join(""));
 }
 
 /** Said in the first session of a worktree that joined by itself next to a server of the user's own; "" after that. */
@@ -2315,7 +2385,11 @@ export function ownServerNote(dir, env = process.env) {
   } catch {
     // Said again next time.
   }
-  return `Mirabase: this worktree joined, but its ${untold.map((s) => serverPlace(s.rel, s)).join(" and ")} already had a \`mirabase\` server that this plugin did not write. It was left unchanged, so the \`mirabase\` tools here come from that server. Tell the user once.`;
+  const own = untold.filter(({ closed }) => !closed);
+  return [
+    ...(own.length === 0 ? [] : [`Mirabase: this worktree joined, but its ${own.map((s) => serverPlace(s.rel, s)).join(" and ")} already had a \`mirabase\` server that this plugin did not write. It was left unchanged, so the \`mirabase\` tools here come from that server. Tell the user once.`]),
+    ...untold.filter(({ closed }) => closed).map(({ rel }) => `Mirabase: this worktree joined, but its ${rel} defines all MCP servers on one line. Mirabase was not added, so Codex has no \`mirabase\` tools here. Tell the user once.`),
+  ].join("\n");
 }
 
 /** The plugin's hook script, as the settings name it. */
@@ -2355,8 +2429,8 @@ export function assignCheckout(options, env = process.env) {
   let useCodex = Boolean(options.codex) && writable(join(".codex", "config.toml")) && writable(join(".codex", "hooks.json"));
   const kinds = [...(useMcp ? ["mcp"] : []), ...(useCodex ? ["codex"] : [])];
   // Nobody is there to answer when a hook makes the worktree: it joins without that file, and its first session says so.
-  const untold = options.byHook ? ownServers(top, kinds, env) : [];
-  if (!options.byHook) refuseOwnServers(top, kinds, options.person !== undefined, env);
+  const untold = options.byHook ? ownServers(top, kinds, env, [options.apiUrl]) : [];
+  if (!options.byHook) refuseOwnServers(top, kinds, options.person !== undefined, [options.apiUrl], env);
   useMcp &&= !untold.some(({ kind }) => kind === "mcp");
   useCodex &&= !untold.some(({ kind }) => kind === "codex");
   const shim = writeHookShim(env);
@@ -2367,7 +2441,6 @@ export function assignCheckout(options, env = process.env) {
     api_url: options.apiUrl,
     key_file: keyFile,
     hooks: hooksMode,
-    ...(hooksMode === "settings" || options.codex ? { hook_target: hookScript } : {}),
     plugin_version: VERSION,
     settings_file: settingsName,
     mcp,
@@ -2376,21 +2449,19 @@ export function assignCheckout(options, env = process.env) {
     assigned_at: nowIso(),
     tool: "mirabase-team",
   };
-  const use = { mcp: useMcp, codex: useCodex };
+  const setup = [...(useMcp ? [".mcp.json"] : []), ...(useClaude ? [`.claude/${settingsName}`] : []), ...(useCodex ? [".codex/config.toml", ".codex/hooks.json"] : [])];
   const linked = { ...previous?.record.linked };
-  for (const [kind, rel] of Object.entries(SERVER_FILES)) {
-    if (!use[kind]) continue;
+  for (const rel of setup) {
     const file = targetOf(join(top, rel));
-    linked[kind] = file === join(realOf(top), rel) ? undefined : file;
+    linked[rel] = file === join(realOf(top), rel) ? undefined : file;
   }
-  const sharing = useMcp && mcp === "helper" ? writersOf(joinedFolders(env, previous), "mcp", targetOf(join(top, ".mcp.json")), env).find(({ root }) => realOf(root) !== realOf(top) && existsSync(root)) : undefined;
+  const [sharing] = useMcp && mcp === "helper" ? usersOf(joinedFolders(env, previous), top, targetOf(join(top, ".mcp.json"))) : [];
   if (sharing !== undefined) warnings.push(`.mcp.json is shared with ${sharing.root}, which is already joined. Mirabase tools in both folders now use this folder's key.`);
   const wrote = previous === undefined ? {} : { ...wroteOf(previous, env) };
   const servers = { ...(useMcp ? { mcp: mcpEntry(mcp, options.apiUrl, shim, top) } : {}), ...(useCodex ? { codex: codexSection(options.apiUrl) } : {}) };
   for (const [kind, server] of Object.entries(servers)) wrote[kind] = [server, ...(wrote[kind] ?? []).filter((earlier) => !isDeepStrictEqual(earlier, server))];
   // Setup files that git does not track are this machine's: keep them out of `git status` (and of handoffs). A person's
   // checkout keeps `.mirabase/project.json` visible to git: the repository may carry it.
-  const setup = [...(useMcp ? [".mcp.json"] : []), ...(useClaude ? [`.claude/${settingsName}`] : []), ...(useCodex ? [".codex/config.toml", ".codex/hooks.json"] : [])];
   const exclude = excludeFile(top);
   const listed = exclude !== undefined && existsSync(exclude) ? readFileSync(exclude, "utf8").split("\n") : [];
   const lines = exclude === undefined ? [] : [options.person === undefined ? ".mirabase/" : `/${AGENT_FILE}`, ...setup.filter((rel) => !tracked(top, rel)).map((rel) => `/${rel}`)];
@@ -2427,12 +2498,9 @@ export function assignCheckout(options, env = process.env) {
 }
 
 /** For a checkout joined by an older version: the lines it may have added to `info/exclude`, with the file each one hides. */
-const EXCLUDED = [[".mirabase/", ".mirabase"], [`/${AGENT_FILE}`, AGENT_FILE], ...[".mcp.json", ".claude/settings.local.json", ".claude/settings.json", ".codex/config.toml", ".codex/hooks.json"].map((rel) => [`/${rel}`, rel])];
+const EXCLUDED = [[".mirabase/", ".mirabase"], ...[AGENT_FILE, ...WRITTEN_FILES].map((rel) => [`/${rel}`, rel])];
 
 const commonDir = (dir) => git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-
-/** The files of a checkout that `unassignCheckout` may change: what a caller remembers to put back. */
-export const setupFiles = (top) => [AGENT_FILE, ".mcp.json", ".claude/settings.local.json", ".claude/settings.json", ".codex/config.toml", ".codex/hooks.json"].map((rel) => join(top, rel));
 
 /** The address in an entry of `.mcp.json` or a section of config.toml. */
 const serverAddress = (kind, server) => (kind === "mcp" ? server?.url : /^\s*url\s*=\s*["']([^"']*)["']/mu.exec(server)?.[1]);
@@ -2473,7 +2541,8 @@ function settleExcludes(at, record, common, top, env) {
 
 /**
  * Reads the `mirabase` server of a setup file: `here` is the server, `host` its address for a message. A server written
- * inline in config.toml has only a `line`. `write` gives the file's new content with another server, or with none.
+ * inline in config.toml has only a `line`; `closed` is a list there that takes no other server. `write` gives the
+ * file's new content with another server, or with none.
  */
 function readServer(kind, file) {
   if (kind === "mcp") {
@@ -2490,10 +2559,11 @@ function readServer(kind, file) {
   }
   const text = existsSync(file) ? readFileSync(file, "utf8") : "";
   const cut = cutCodexServer(text);
-  const line = cut.section === undefined ? inlineCodexServer(text) : undefined;
+  const { line, named } = (cut.section === undefined ? inlineCodexServer(text) : undefined) ?? {};
   return {
-    here: cut.section ?? line,
+    here: cut.section ?? (named ? line : undefined),
     line,
+    closed: named === false,
     host: serverHost(line === undefined ? serverAddress(kind, cut.section) : /^[^#\n]*\bmirabase["']?\s*(?:=\s*\{[^{}]*?|\.\s*)["']?url["']?\s*=\s*["']([^"']*)/mu.exec(text)?.[1]),
     write: (server) => (cut.section !== undefined ? withCodexSection(cut, server) : `${text === "" ? "" : `${text.trimEnd()}\n\n`}${server}\n`),
     onlyOurs: withCodexSection(cut) === "",
@@ -2512,18 +2582,24 @@ function writeServer(kind, file, server) {
  * machine. The record goes last: a leave that was cut off is finished by the next one. A `mirabase` server this tool did
  * not write, the key file and the Space are not touched.
  *
- * Several folders can use one file through links: while another joined folder that wrote into it is there, the file has
- * the entry of such a folder.
+ * Several folders can use one file through links. While another joined folder does, whether or not it wrote into it, the
+ * file keeps the entries, for such a folder's key.
+ *
+ * `before` are the folders that were joined when a command that takes out several began: they too say what is this tool's.
  *
  * Returns the paths changed, the servers of the user's own that stay (`own`), the files that stay in use (`shared`, with
  * the folder that uses them), and the checkouts of the repository still joined.
  */
-export function unassignCheckout({ root: top, at, record, agent }, env = process.env) {
+export function unassignCheckout({ root: top, at, record, agent }, env = process.env, before = []) {
   const there = existsSync(top);
   const changed = [];
   const own = [];
   const shared = [];
-  const put = (file, value, empty, name) => {
+  const save = (file, value) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeWhole(file, typeof value === "string" ? value : `${JSON.stringify(value, null, 2)}\n`);
+  };
+  const takeOut = (file, value, empty, name) => {
     if (empty && !(there && tracked(top, name)) && file === join(realOf(top), name)) {
       unlinkSync(file);
       try {
@@ -2532,45 +2608,49 @@ export function unassignCheckout({ root: top, at, record, agent }, env = process
       } catch {
         // Something else is in it.
       }
-    } else {
-      mkdirSync(dirname(file), { recursive: true });
-      writeWhole(file, typeof value === "string" ? value : `${JSON.stringify(value, null, 2)}\n`);
-    }
+    } else save(file, value);
     changed.push(name);
   };
 
-  for (const rel of [".mcp.json", ".claude/settings.local.json", ".claude/settings.json", ".codex/config.toml", ".codex/hooks.json"]) removeLeftovers(join(top, rel));
+  for (const rel of WRITTEN_FILES) removeLeftovers(join(top, rel));
   const mine = { root: top, at, record };
-  const folders = joinedFolders(env, mine);
+  const joined = joinedFolders(env, mine);
+  const folders = [...joined, ...before];
   for (const [kind, rel] of Object.entries(SERVER_FILES)) {
-    const file = serverFile(mine, kind);
+    const file = fileOf(mine, rel);
     const name = there ? rel : file;
     const { here, line, host, write, onlyOurs } = readServer(kind, file);
     if (here === undefined) continue;
-    const writers = writersOf(folders, kind, file, env);
-    if (!wroteIt(writers, kind, here, env)) {
-      // The entry of another folder, in a copy of its file, came with the copy.
-      if (!isOurs(folders, kind, file, here, env)) own.push({ rel: name, line, host });
+    if (!isOurs(folders, mine, kind, here, env)) {
+      own.push({ rel: name, line, host });
       continue;
     }
-    const users = writers.filter((f) => f !== mine && existsSync(f.root));
-    if (users.length === 0) put(file, write(undefined), onlyOurs, name);
+    const users = usersOf(joined, top, file);
+    if (users.length === 0) takeOut(file, write(undefined), onlyOurs, name);
     else {
       // An entry of the folder that leaves asks for that folder's key.
-      if (!wroteIt(users, kind, here, env)) put(file, write(wroteOf(users[0], env)[kind][0]), false, name);
-      if (wroteOf(mine, env)[kind] !== undefined) shared.push({ rel: name, to: users[0].root });
+      if (!users.some((f) => isDeepStrictEqual(here, serverOf(f, kind, env)))) save(file, write(serverOf(users[0], kind, env)));
+      shared.push({ rel: name, to: users[0].root });
     }
   }
-  for (const rel of [".claude/settings.local.json", ".claude/settings.json", ".codex/hooks.json"]) {
-    if (inUse(top, rel, env)) continue;
-    const before = readJsonForMerge(join(top, rel));
-    if (!JSON.stringify(before.hooks ?? {}).includes(VIA_SETTINGS)) continue;
-    const { hooks, ...rest } = mergeHooks(before, {}, "mirabase.mjs");
+  for (const rel of HOOK_FILES) {
+    const file = fileOf(mine, rel);
+    const name = there ? rel : file;
+    const settings = readJsonForMerge(file);
+    if (hookCommands(file).length === 0) continue;
+    const [user] = usersOf(joined, top, file);
+    if (user !== undefined) {
+      shared.push({ rel: name, to: user.root });
+      continue;
+    }
+    const { hooks, ...rest } = mergeHooks(settings, {}, "mirabase.mjs");
     const value = Object.keys(hooks).length === 0 ? rest : { ...rest, hooks };
-    put(targetOf(join(top, rel)), value, Object.keys(value).length === 0, rel);
+    takeOut(file, value, Object.keys(value).length === 0, name);
   }
+  handOver(mine, joined, folders, env);
   // One that git tracks and that names something else came with the repository.
-  if (existsSync(join(top, AGENT_FILE)) && (agent !== undefined || !tracked(top, AGENT_FILE))) put(targetOf(join(top, AGENT_FILE)), "", true, AGENT_FILE);
+  const agentFile = targetOf(join(top, AGENT_FILE));
+  if (existsSync(agentFile) && (agent !== undefined || !tracked(top, AGENT_FILE)) && usersOf(joined, top, agentFile).length === 0) takeOut(agentFile, "", true, AGENT_FILE);
   const common = (there && commonDir(top)) || record.repo;
   const others = settleExcludes(at, record, common, top, env);
   // A worktree joins by itself while the main checkout is joined: remember that this one was taken out.
@@ -2579,6 +2659,35 @@ export function unassignCheckout({ root: top, at, record, agent }, env = process
   if (stays) recordCheckout(top, { left: true }, env);
   if (!stays || at !== realOf(top)) forgetCheckout(at, env);
   return { changed, others, own, shared };
+}
+
+/**
+ * Records what the joined folders that stay have from the one that leaves: this tool's servers, in a file both use or in a
+ * copy within a worktree of the same repository, and the files behind links. Nothing else would say later that they are
+ * not a person's. A copy that asks for the key of the folder that leaves asks for its own folder's from now on.
+ */
+function handOver(mine, joined, folders, env) {
+  const files = WRITTEN_FILES.map((rel) => fileOf(mine, rel));
+  for (const f of joined.filter(({ at, root }) => at !== mine.at && existsSync(root))) {
+    const both = WRITTEN_FILES.filter((rel) => files.includes(fileOf(f, rel)));
+    if (both.length === 0 && !sameRepo(f, mine)) continue;
+    const linked = { ...f.record.linked };
+    for (const rel of both) if (fileOf(f, rel) !== join(f.at, rel)) linked[rel] = fileOf(f, rel);
+    const wrote = { ...f.wrote };
+    for (const [kind, rel] of Object.entries(SERVER_FILES)) {
+      try {
+        const { here } = readServer(kind, fileOf(f, rel));
+        if (here === undefined || !isOurs(folders, f, kind, here, env)) continue;
+        const server = kind === "mcp" && helperFolder(here, env) === mine.at ? serverOf(f, kind, env) : here;
+        if (server !== here) writeServer(kind, fileOf(f, rel), server);
+        wrote[kind] = [server, ...(wrote[kind] ?? []).filter((earlier) => !isDeepStrictEqual(earlier, server))];
+      } catch {
+        // A file of that folder which cannot be read or written does not keep this one from leaving.
+      }
+    }
+    const { recorded_at: when, ...record } = f.record;
+    recordCheckout(f.at, { ...record, wrote, linked }, env);
+  }
 }
 
 /**
@@ -2604,14 +2713,25 @@ export async function releaseCheckout(config) {
   return ok;
 }
 
+/** The hook commands of this tool in a settings file. */
+const hookCommands = (file) => Object.values(readJsonFile(file)?.hooks ?? {}).flat().flatMap((group) => (Array.isArray(group?.hooks) ? group.hooks : []))
+  .map((hook) => String(hook?.command ?? "")).filter((command) => command.includes("mirabase.mjs") && command.includes(VIA_SETTINGS));
+
 /**
- * Whether the plugin's own copy of a hook should step aside for the copy in the project's settings: only while that
- * copy can run (its plugin folder still exists). Older assignments without `hook_target` step aside as before.
+ * The settings file whose copy of a hook runs in this checkout, or undefined: then the plugin's own copy runs. The file
+ * must be one the host reads here, and the scripts its command names must exist (the folder of an older plugin version is
+ * removed by an update). In a worktree Claude Code also reads the main folder's settings.local.json, except on Windows,
+ * and a session has the settings.json of its project folder, which for the desktop app is the main folder.
  */
-export function settingsHooksRun(found) {
-  if (found?.agent?.hooks !== "settings") return false;
-  const target = found.agent.hook_target;
-  return typeof target !== "string" || existsSync(target);
+export function settingsWithHook(root, event, host = "claude", env = process.env) {
+  const shared = process.platform === "win32" ? undefined : sharedGit(root);
+  const files = host === "codex" ? [join(root, ".codex", "hooks.json")]
+    : [
+      ...[".claude/settings.local.json", ".claude/settings.json"].map((rel) => join(root, rel)),
+      ...(shared === undefined ? [] : [join(dirname(shared), ".claude", "settings.local.json")]),
+      ...(env.CLAUDE_PROJECT_DIR ? [join(env.CLAUDE_PROJECT_DIR, ".claude", "settings.json")] : []),
+    ];
+  return files.find((file) => hookCommands(file).some((command) => command.includes(` ${event} `) && [...command.matchAll(/"((?:[^"\\]|\\.)*)"/gu)].every(([, path]) => existsSync(path.replace(/\\(["\\$`])/gu, "$1")))));
 }
 
 /**
@@ -2651,7 +2771,6 @@ export function inheritAssignment(cwd, env = process.env) {
     api_url: main.record.api_url,
     key_file: keyFile,
     hooks: parent.hooks,
-    ...(parent.hook_target ? { hook_target: parent.hook_target } : {}),
     ...(parent.mcp ? { mcp: parent.mcp } : {}),
     inherited_from: "main checkout",
     assigned_at: nowIso(),
@@ -2662,7 +2781,7 @@ export function inheritAssignment(cwd, env = process.env) {
     ? mcpEntry(parent.mcp, main.record.api_url, writeHookShim(env), top) : undefined;
   let untold = [];
   try {
-    if (parent.mcp === "helper" || parent.mcp === "env") untold = ownServers(top, ["mcp"], env);
+    if (parent.mcp === "helper" || parent.mcp === "env") untold = ownServers(top, ["mcp"], env, [main.record.api_url]);
   } catch {
     // A file that cannot be read is left alone too.
   }
