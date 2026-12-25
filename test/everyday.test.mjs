@@ -230,7 +230,7 @@ test("the person is told once where the conversation is saved, and again when th
   const start = (env = {}) => amy.hook("session-start", { session_id: "told", source: "startup" }, { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API, ...env });
   const first = await start();
   const where = API.replace("http://", "");
-  const off = "To turn this off, set MIRABASE_CAPTURE=off and restart Claude Code. Everything before the restart is still saved.";
+  const off = "To turn this off, set MIRABASE_CAPTURE=off in your shell and restart Claude Code. Anything said before then is still saved.";
   assert.equal(first.shown, `Mirabase is saving this conversation to your Space "Amy" on ${where}. You are the only member. ${off}`);
   assert.match(first.stdout, /this conversation is saved to "Amy"/u);
   assert.equal((await start()).shown, undefined);
@@ -312,7 +312,7 @@ test("off is off in every spelling, and a word that means nothing does not save 
   const cat = await person(AMY, { join: false });
   const own = { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API, MIRABASE_CAPTURE: "ture" };
   const said = async () => (await cat.hook("session-start", { session_id: "ture", source: "startup" }, own)).shown;
-  assert.equal(await said(), 'Mirabase is not saving this conversation: MIRABASE_CAPTURE is "ture". Set it to on or off.');
+  assert.equal(await said(), 'Mirabase is not saving this conversation: MIRABASE_CAPTURE is set to "ture". Unset it to save only where nobody else can read, or set it to on or off. Then restart Claude Code.');
   assert.equal(await said(), undefined);
   const before = fake.ingested.length;
   await cat.hook("session-end", { session_id: "ture", transcript_path: transcript(cat.home, "ture") }, own);

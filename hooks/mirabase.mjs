@@ -35,9 +35,9 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { captureAllowed, consentCommand, pendingTask, redactSecrets, sendTask } from "./experience.mjs";
-import { checkNews, EDIT_EVERY_MS, forgetNews, newsOn, noteAnswer, serverMissed, serverQuiet, startNews } from "./news.mjs";
+import { checkNews, EDIT_EVERY_MS, forgetNews, newsOn, noteAnswer, serverDown, serverMissed, serverQuiet, startNews } from "./news.mjs";
 import { openSuggestion, otherFolderNote, routingLines, spaceListBlock, suggestionNote } from "./routing.mjs";
-import { captureLine, everydayRule, placeOf } from "./spaces.mjs";
+import { blockedWhy, captureLine, DEFAULT_NAME, everydayRule, placeOf } from "./spaces.mjs";
 import * as team from "./team.mjs";
 
 export const VERSION = "0.11.8";
@@ -453,7 +453,7 @@ export function connectionNote(config, state) {
   if (state.state === "unexpected") {
     return `Mirabase plugin: not connected. ${where} answered HTTP ${state.status} where a Mirabase API answers who the key is, so nothing was read from Mirabase and ${lost}. Fix: set MIRABASE_API_URL to the server's address without a path (such as http://127.0.0.1:4010) ${RESTART}. ${tell}`;
   }
-  const later = config.capture ? "this conversation is saved only if the server answers when the session is compacted or ends" : "saving conversations is turned off";
+  const later = config.capture ? "this conversation is saved only if the server answers later" : "saving conversations is turned off";
   if (state.state === "unavailable") {
     return `Mirabase plugin: not connected. ${where} answered HTTP ${state.status} (a server error or a busy server), so nothing was read from Mirabase and ${later}. Fix: if it keeps happening, check the server's logs; a new session tries again. ${tell}`;
   }
@@ -490,6 +490,9 @@ function keyNotes(config, state) {
   ];
 }
 
+/** The API takes an id or `ext:<external id>`. With a name nothing but the conversation finds its way. */
+const byNameNote = (place) => (place.byName === undefined ? undefined : `Mirabase plugin: MIRABASE_SPACE is not the id of ${place.name}, so nothing was read from it. Fix: set MIRABASE_SPACE=${team.oneLine(place.byName, 80)} ${RESTART}. Tell the user once.`);
+
 /**
  * What the session starts with: who saves the conversation, the memory index and who changed what lately. The Agent is
  * told the conversation is saved only after the service accepted the key; otherwise it gets the reason and the fix.
@@ -517,7 +520,7 @@ export async function sessionStartText(config, cwd = "", sessionId = "") {
   if (state.state !== "connected") return connectionNote(config, state);
   rememberPlace(config, sessionId, place);
   config.shown = noticeForUser(config, place, state);
-  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
+  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), byNameNote(place), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   const list = spaceListBlock(config, place, cwd);
   if (list === undefined && remembered === "" && changes.length === 0) return notice;
   // The host cuts a longer text at its end, where the closing tag is: the memory file gives way first.
@@ -578,22 +581,29 @@ function forgetOldRefusals(config) {
 const sharedFile = (config, sessionId) => join(config.dataDir, "shared", `${safeName(sessionId)}.json`);
 
 /**
- * Keeps that this session's conversation is not saved, because others can read the Space, so the later hooks do not read
- * the transcript for nothing. Whether it may be saved is asked again before every save (see upload).
+ * Keeps that this session's conversation is not saved, as the agent and the person were told, because others can read the
+ * Space or nothing can be saved there. Whether it may be saved is asked again before every save (see upload).
  */
 function rememberPlace(config, sessionId, place) {
   if (!sessionId) return;
   try {
-    if (config.captureMode === "auto" && place.save === undefined && place.readers !== undefined) {
+    if (config.capture && place.save === undefined && !place.countLater) {
       mkdirSync(join(config.dataDir, "shared"), { recursive: true });
-      writeFileSync(sharedFile(config, sessionId), JSON.stringify({ space: config.space, at: new Date().toISOString() }));
+      writeFileSync(sharedFile(config, sessionId), JSON.stringify({ space: config.space, mode: config.captureMode, at: new Date().toISOString() }));
     } else if (existsSync(sharedFile(config, sessionId))) unlinkSync(sharedFile(config, sessionId));
   } catch {
     // Without the record the save asks again and comes to the same answer.
   }
 }
 
-const sharedInSession = (config, sessionId) => config.captureMode === "auto" && Boolean(sessionId) && existsSync(sharedFile(config, sessionId));
+/** Whether that was said to this session, with the same MIRABASE_CAPTURE as now. */
+function sharedInSession(config, sessionId) {
+  try {
+    return Boolean(sessionId) && (JSON.parse(readFileSync(sharedFile(config, sessionId), "utf8")).mode ?? "auto") === config.captureMode;
+  } catch {
+    return false;
+  }
+}
 
 /** Whether a hook of this session found the key refused, or the address not a Mirabase API. */
 export function refusedInSession(config, sessionId) {
@@ -609,7 +619,7 @@ function cursorAt(path) {
     return {
       lastId: cursor.last_id,
       ...(typeof cursor.conversation === "string" && cursor.conversation !== "" ? { conversation: cursor.conversation } : {}),
-      parts: Number.isInteger(cursor.parts) && cursor.parts > 0 ? cursor.parts : 1,
+      parts: Number.isInteger(cursor.parts) && cursor.parts >= 0 ? cursor.parts : 1,
     };
   } catch {
     return undefined;
@@ -707,11 +717,10 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
     const pending = batches(pendingMessages(messages, cursor?.lastId));
     // Asked before every save, not only at session start: a member may have joined the Space since.
     let target;
-    if (pending.length > 0 && config.captureMode === "on" && config.space !== "default") target = { space: config.space };
-    else if (pending.length > 0) {
+    if (pending.length > 0) {
       const place = await placeOf(config);
       target = place.save;
-      if (target === undefined) note(config, place.unchosen ? "conversation not saved: no Space is chosen" : place.readers === undefined ? "conversation not saved: the members of the Space could not be counted" : "conversation not saved: others can read this Space");
+      if (target === undefined) note(config, place.unchosen ? "conversation not saved: no Space is chosen" : place.blocked !== undefined ? `conversation not saved: ${blockedWhy(place)}` : place.readers === undefined ? "conversation not saved: the members of the Space could not be counted" : "conversation not saved: others can read this Space");
     }
     for (const batch of target === undefined ? [] : pending) {
       const first = batch[0];
@@ -735,6 +744,7 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
       if (!result.ok) {
         note(config, `ingest refused with HTTP ${result.status}; ${batch.length} messages stay unsaved`);
         if (refusedStatus(result.status)) rememberConnection(config, sessionId, { state: "refused", status: result.status });
+        if (refusedStatus(result.status) || result.status === 404) noteUntold(config, { ...target, status: result.status }, sessionId);
         break;
       }
       parts += 1;
@@ -743,13 +753,33 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
       }));
       saved += batch.length;
     }
-    if (saved > 0) await noteUntold(config, target, sessionId);
+    if (saved > 0) noteUntold(config, target, sessionId);
   } catch (error) {
     note(config, `ingest failed: ${error instanceof Error ? error.name : "error"}`);
   } finally {
     unlock();
   }
   return { saved };
+}
+
+/**
+ * With saving turned off: what was said until now is passed over, so that it is not saved either when the session goes on
+ * without `off` later.
+ */
+function passOver(config, { sessionId, transcriptPath }) {
+  if (!sessionId || !transcriptPath) return;
+  const messages = transcriptMessages(transcriptPath);
+  if (messages.length === 0) return;
+  const unlock = lock(config, sessionId);
+  if (unlock === undefined) return;
+  try {
+    const cursor = readCursor(config, sessionId, messages);
+    writeFileSync(cursorFile(config, sessionId), JSON.stringify({
+      last_id: messages[messages.length - 1].id, parts: cursor?.parts ?? 0, ...(cursor === undefined || cursor.conversation === sessionId ? {} : { conversation: cursor.conversation }),
+    }));
+  } finally {
+    unlock();
+  }
 }
 
 /** Whether a hook should save now. Stop waits for a stretch of conversation; the other two take what there is. */
@@ -780,11 +810,21 @@ function flag(args, name) {
 // ---------- what the person is told ----------
 
 const toldFile = (config) => join(config.dataDir, "told.json");
-/** The last save into a Space the person was not told about: `{ apiUrl, space, name, readers, session }`. */
-const untoldFile = (config) => join(config.dataDir, "untold.json");
+/**
+ * What happened to a conversation and the person was not told: a save into a Space, or one that was refused (`status`).
+ * One file for each address, Space and group of readers: `{ apiUrl, space, id, name, readers, status, session }`.
+ */
+const untoldFolder = (config) => join(config.dataDir, "untold");
 const markOf = (about) => createHash("sha256").update(about).digest("hex").slice(0, 16);
-/** One mark for each address, Space and group of readers. */
-const saveMark = (config, save, own = save.readers === 1) => markOf(`${config.apiUrl} ${save.space} ${own ? "own" : "shared"}`);
+/**
+ * One mark for each address, Space and group of readers, and one each for "not saving there" and "could not save". Without
+ * the Space's own id, `default` is told apart by the key: another account has another default Space.
+ */
+const placeMark = (config, save, kind) => markOf(`${save.apiUrl ?? config.apiUrl} ${save.id ?? (save.space === "default" ? `default ${markOf(config.apiKey)}` : save.space)} ${kind}`);
+const saveMark = (config, save) => placeMark(config, save, save.status !== undefined ? "refused" : save.readers === 1 ? "own" : "shared");
+/** What is no longer true once a conversation was saved there, or once nothing can be. */
+const NOT_SAVED = ["refused", "blocked"];
+const SAVED = ["own", "shared"];
 
 function readTold(config) {
   try {
@@ -795,94 +835,126 @@ function readTold(config) {
   }
 }
 
-function markTold(config, mark) {
+/** `over`: marks of what no longer holds, so that it is said again when it does. */
+function markTold(config, mark, over = []) {
   // Nobody sees what a run without a person prints: the next session with one still has to say it.
   if (config.unattended) return;
   try {
     mkdirSync(config.dataDir, { recursive: true });
-    writeFileSync(toldFile(config), JSON.stringify([...readTold(config), mark].slice(-100)), { mode: 0o600 });
+    writeFileSync(toldFile(config), JSON.stringify([...readTold(config).filter((m) => m !== mark && !over.includes(m)), mark].slice(-100)), { mode: 0o600 });
   } catch {
     // It cannot be remembered: once at each start is too often, and never is worse.
   }
 }
 
-/** The save the person was not told about, or undefined. */
-function untoldSave(config) {
+/** Takes what the person was not told yet, of one session or of all, and forgets it: it is said now. */
+function takeUntold(config, session) {
+  const taken = [];
+  let names;
   try {
-    const save = JSON.parse(readFileSync(untoldFile(config), "utf8"));
-    return typeof save?.space === "string" && typeof save.name === "string" && save.apiUrl === config.apiUrl ? save : undefined;
+    names = readdirSync(untoldFolder(config)).filter((name) => name.endsWith(".json")).sort();
   } catch {
-    return undefined;
+    return taken;
   }
-}
-
-function forgetUntold(config) {
-  try {
-    unlinkSync(untoldFile(config));
-  } catch {
-    // Nothing was kept.
+  for (const name of names) {
+    try {
+      const save = JSON.parse(readFileSync(join(untoldFolder(config), name), "utf8"));
+      if (session !== undefined && save?.session !== session) continue;
+      unlinkSync(join(untoldFolder(config), name));
+      if (typeof save?.space === "string" && typeof save.name === "string" && typeof save.apiUrl === "string") taken.push(save);
+    } catch {
+      // Another session took it first.
+    }
   }
+  return taken;
 }
 
 /**
- * After a save: keeps that the person has not been told of this Space, because the server did not answer at session
- * start or nobody was watching. The next stop or session start that somebody sees says it.
+ * After a save, or after one that the server refused: keeps that the person has not been told, because the server did not
+ * answer at session start, nobody was watching, or somebody joined the Space since. The next stop or session start that
+ * somebody sees says it.
  */
-async function noteUntold(config, target, sessionId) {
+function noteUntold(config, target, sessionId) {
   try {
     const told = readTold(config);
-    if (told.includes(saveMark(config, target, true)) || told.includes(saveMark(config, target, false))) return;
-    const save = target.name === undefined ? (await placeOf(config)).save : target;
-    if (save === undefined) return;
-    writeFileSync(untoldFile(config), JSON.stringify({ apiUrl: config.apiUrl, space: save.space, name: save.name, readers: save.readers, session: sessionId }), { mode: 0o600 });
+    // It works again: the person was last told that it does not.
+    const again = target.status === undefined && NOT_SAVED.some((kind) => told.includes(placeMark(config, target, kind)));
+    if (!again && told.includes(saveMark(config, target))) return;
+    // Who can read it could not be counted: that alone is not news.
+    if (!again && target.status === undefined && target.readers === undefined && told.includes(placeMark(config, target, "own"))) return;
+    mkdirSync(untoldFolder(config), { recursive: true, mode: 0o700 });
+    const { space, id, name, readers, status } = target;
+    writeFileSync(join(untoldFolder(config), `${saveMark(config, target)}.json`), JSON.stringify({ apiUrl: config.apiUrl, space, id, name, readers, status, session: sessionId }), { mode: 0o600 });
   } catch {
     // The next session start says it before it saves again.
   }
 }
 
-/** Where a conversation goes, who reads it there and how to stop it: `this` one, or an `earlier` one that is there already. */
+const shownHost = (apiUrl) => shownUrl(apiUrl).replace(/^https?:\/\//u, "");
+const placed = (save) => (save.name === DEFAULT_NAME ? save.name : save.readers === 1 ? `your Space ${save.name}` : `the Space ${save.name}`);
+
+/** Where a conversation goes and who reads it there: `this` one, or an `earlier` one that is there already. */
 function savingText(config, save, which = "this") {
-  const app = config.team?.host === "codex" ? "Codex" : "Claude Code";
-  const space = save.readers === 1 ? `your Space ${save.name}` : `the Space ${save.name}`;
+  const where = `${placed(save)} on ${shownHost(save.apiUrl ?? config.apiUrl)}`;
+  if (save.status !== undefined) return `Mirabase could not save ${which === "this" ? "this" : "an earlier"} conversation to ${where}: the server refused it (HTTP ${save.status}).`;
   const readers = save.readers === 1 ? "You are the only member." : save.readers === undefined ? "Everyone in that Space can read it." : `Its ${save.readers} members can read it.`;
-  const host = shownUrl(config.apiUrl).replace(/^https?:\/\//u, "");
-  return `Mirabase ${which === "this" ? "is saving this" : "saved an earlier"} conversation to ${space} on ${host}. ${readers} To turn this off, set MIRABASE_CAPTURE=off and restart ${app}. Everything before the restart is still saved.`;
+  return `Mirabase ${which === "this" ? "is saving this" : "saved an earlier"} conversation to ${where}. ${readers}`;
 }
 
-/** The notice for a save made without one: at a stop for this session's own, at a start for an earlier one. "" for none. */
-function untoldNotice(config, stopping = undefined) {
-  const save = config.unattended ? undefined : untoldSave(config);
-  if (save === undefined || (stopping !== undefined && save.session !== stopping)) return "";
-  forgetUntold(config);
-  const mark = saveMark(config, save);
-  if (readTold(config).includes(mark)) return "";
-  markTold(config, mark);
-  return savingText(config, save, stopping === undefined ? "earlier" : "this");
+const offText = (config) => `To turn this off, set MIRABASE_CAPTURE=off in your shell and restart ${config.team?.host === "codex" ? "Codex" : "Claude Code"}. Anything said before then is still saved.`;
+
+/**
+ * The person is told of these saves, unless they were already: the sentences for that, and the marks that they were said.
+ * `ahead`: this one is still to be made. When the last one there was refused, it is announced only once one has worked.
+ */
+function tellSaves(config, saves, which, ahead = false) {
+  const lines = [];
+  for (const save of saves) {
+    const mark = saveMark(config, save);
+    const told = readTold(config);
+    if (ahead && told.includes(placeMark(config, save, "refused"))) continue;
+    const over = (save.status === undefined ? NOT_SAVED : []).map((kind) => placeMark(config, save, kind));
+    if (told.includes(mark) && !over.some((m) => told.includes(m))) continue;
+    markTold(config, mark, over);
+    lines.push(savingText(config, save, which));
+  }
+  return lines;
 }
+
+/** One text of what is said about saves; how to turn it off comes once, and only when something was saved. */
+const savesText = (config, lines) => [...lines, ...(lines.some((line) => / is saving | saved an /u.test(line)) ? [offText(config)] : [])].join(" ");
+
+/** At a stop: what happened to this session's conversation and was not said yet, or "". */
+const untoldNotice = (config, sessionId) => (config.unattended ? "" : savesText(config, tellSaves(config, takeUntold(config, sessionId), "this")));
 
 /**
  * What the person is told, not the agent: that this conversation is saved, where, who can read it there and how to stop
- * it; or, on a computer without a key, what is missing. Once for each Space, group of readers and address, so no
- * session after the first starts with it. "" when there is nothing new to say.
+ * it; that it is not, although they asked for it; or, on a computer without a key, what is missing. Once for each Space,
+ * group of readers and address, so no session after the first starts with it. "" when there is nothing new to say.
  */
 export function noticeForUser(config, place, state) {
-  let text;
-  let mark;
+  const once = (mark, text, over) => {
+    if (readTold(config).includes(mark)) return "";
+    markTold(config, mark, over);
+    return text;
+  };
   if (config.apiKey === "" && config.team === undefined && !config.managementKey) {
-    mark = markOf("no key");
-    text = "Mirabase is installed with no key yet, so nothing is recalled or saved automatically. With a key file, run /mirabase:team-join --key-file <file>. With a key, set MIRABASE_API_KEY and restart.";
-  } else if (state?.state === "connected" && state.canWrite && config.captureUnknown !== undefined) {
-    mark = markOf(`capture ${config.captureUnknown}`);
-    text = `Mirabase is not saving this conversation: MIRABASE_CAPTURE is ${config.captureUnknown}. Set it to on or off.`;
-  } else if (state?.state === "connected" && state.canWrite && config.capture && place?.save !== undefined) {
-    mark = saveMark(config, place.save);
-    text = savingText(config, place.save);
+    return once(markOf("no key"), "Mirabase is installed with no key yet, so nothing is recalled or saved automatically. With a key file, run /mirabase:team-join --key-file <file>. With a key, set MIRABASE_API_KEY and restart.");
   }
-  const fresh = text !== undefined && !readTold(config).includes(mark) ? text : "";
-  if (fresh !== "") markTold(config, mark);
+  if (state?.state !== "connected") return "";
+  if (state.canWrite && config.captureUnknown !== undefined) {
+    return once(markOf(`capture ${config.captureUnknown}`), `Mirabase is not saving this conversation: MIRABASE_CAPTURE is set to ${config.captureUnknown}. Unset it to save only where nobody else can read, or set it to on or off. Then restart ${config.team?.host === "codex" ? "Codex" : "Claude Code"}.`);
+  }
+  if (!config.capture) return "";
+  const lines = [];
+  if (state.canWrite && place?.save !== undefined) lines.push(...tellSaves(config, [place.save], "this", true));
+  else if (state.canWrite && config.captureMode === "on" && place?.blocked !== undefined) {
+    const here = { space: config.space, id: place.current?.id };
+    lines.push(once(placeMark(config, here, "blocked"), `Mirabase is not saving this conversation: ${blockedWhy(place)} on ${shownHost(config.apiUrl)}.`, SAVED.map((kind) => placeMark(config, here, kind))));
+  }
   // What was just said also covers an earlier save into the same Space.
-  const earlier = state?.state === "connected" && config.capture ? untoldNotice(config) : "";
-  return [fresh, earlier].filter(Boolean).join(" ");
+  if (!config.unattended) lines.push(...tellSaves(config, takeUntold(config), "earlier"));
+  return savesText(config, lines.filter(Boolean));
 }
 
 /** What the team version of session start says when the role's key cannot be used. */
@@ -967,16 +1039,16 @@ async function promptText(config, input, sessionId) {
   const late = serverMissed(config, sid);
   const [news, pack] = await Promise.all([checkNews(config, sessionId), firstPromptPack(config, prompt, sid, late)]);
   // The check for news starts the pause; without it the context has to.
-  if (pack === undefined && !newsOn(config)) noteAnswer(config, sid, { status: 0 });
+  if (pack === undefined && (!newsOn(config) || serverQuiet(config, sid))) noteAnswer(config, sid, { status: 0 });
   // Not answered: the context of the first prompt is still owed, for when the server is back.
-  if (pack === undefined && (late || serverQuiet(config, sid))) team.saveState(config, sid, { ...team.loadState(config, sid), prompted: false });
+  if (pack === undefined && (late || serverDown(config, sid))) team.saveState(config, sid, { ...team.loadState(config, sid), prompted: false });
   return [news, pack].filter(Boolean).join("\n\n");
 }
 
 /** The context for the session's first prompt, "" when there is none to give, undefined when the server did not answer. */
 async function firstPromptPack(config, prompt, sid, late) {
   // While the server does not answer the prompt goes ahead; the first one after it is back gets the context.
-  if (prompt === "" || !team.taskContextOn(config) || serverQuiet(config, sid)) return "";
+  if (prompt === "" || !team.taskContextOn(config) || serverDown(config, sid)) return "";
   const state = team.loadState(config, sid);
   if (state.prompted) return "";
   team.saveState(config, sid, { ...state, prompted: true });
@@ -1008,12 +1080,13 @@ async function teamClose(config, event, input, session) {
   if (config.apiKey === "" || config.apiProblem !== undefined || refusedInSession(config, session.sessionId)) return "";
   const sid = session.sessionId || "nosession";
   if (event === "session-end") team.noteEnded(config, sid);
-  const reply = lastReply(input, session.transcriptPath);
+  // With saving turned off nothing that was said is kept, here or in the Space.
+  const reply = config.capture ? lastReply(input, session.transcriptPath) : "";
   if (reply !== "") team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), lastMessage: redactSecrets(reply.slice(-4_000)) });
-  const planItems = team.planOpenItems(session.transcriptPath);
+  const planItems = config.capture ? team.planOpenItems(session.transcriptPath) : undefined;
   if (planItems !== undefined) team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), planItems });
   // While the server does not answer, a turn does not wait for it: what is kept here goes with a later stop, or the end.
-  if (event !== "session-end" && (serverQuiet(config, sid) || team.loadState(config, sid).unreachableUntil > Date.now())) return "";
+  if (event !== "session-end" && (serverDown(config, sid) || team.loadState(config, sid).unreachableUntil > Date.now())) return "";
   const t0 = Date.now();
   const result = await team.writeHandoff(config, sid, { draft: event === "pre-compact", ended: event === "session-end" });
   team.metric(config, { event, host: config.team.host, session: team.shortSession(sid), instance: config.team.instance, ms: Date.now() - t0, handoff_status: result.status, skipped: Boolean(result.skipped), conflicts412: result.conflicts ?? 0 });
@@ -1171,6 +1244,7 @@ async function main(event, args, preset) {
     }
     if (event === "stop" && report === "") report = untoldNotice(config, session.sessionId);
     if (event === "stop") await startTaskCapture(config, session);
+    if (!config.capture) passOver(config, session);
     if (!shouldSave(config, event, session)) return;
     if (config.foreground) {
       await upload(config, session);

@@ -56,6 +56,10 @@ const OVERLAP_FILES = 10;
 const UNREACHABLE_BACKOFF_MS = 60_000;
 /** The same after an answer that came too late: a busy engine is back sooner than one that is gone. */
 export const SLOW_BACKOFF_MS = 10_000;
+/** An error that took longer than this is treated like no answer (see request). */
+const STALLED_MS = 1_000;
+/** No answer, a server error, a timeout or a rate limit: asking again at once costs the person time and helps nobody. */
+export const failing = (status) => status === 0 || status >= 500 || status === 408 || status === 429;
 const LIST_PAGES = 10;
 /** Released leases older than this are removed by the computer that wrote them, this many per session start. */
 const OLD_LEASE_MS = 24 * 3_600_000;
@@ -212,7 +216,7 @@ export function checkoutsToChange(env = process.env) {
   const problem = keyFileProblem(file)?.replace("the key file's", "its").replace("the key file", "it");
   if (problem !== undefined) throw new Error(`${file} cannot be used: ${problem}. Nothing was changed`);
   const read = readJsonFile(file);
-  if (read === null || typeof read !== "object" || Array.isArray(read)) throw new Error(`${file} is not valid JSON. It lists the folders that joined, so nothing was changed. Repair it, or move it away`);
+  if (read === null || typeof read !== "object" || Array.isArray(read)) throw new Error(`${file} is not valid JSON. It lists the joined folders, so nothing was changed. Fix it or move it aside`);
   return all;
 }
 
@@ -490,6 +494,8 @@ export async function request(config, method, path, { body, raw, headers = {}, t
       await new Promise((resolve) => setTimeout(resolve, 150 + Math.random() * 250));
       ({ response, text, json } = await send());
     }
+    // An error after seconds would cost as much at every edit as no answer. One that comes at once costs nothing.
+    if (failing(response.status) && Date.now() - until + timeout > STALLED_MS) config.stalled = true;
     return { ok: response.ok, status: response.status, etag: response.headers.get("etag") ?? undefined, text, json };
   } catch (error) {
     config.down = true;
@@ -1339,7 +1345,8 @@ export async function writeHandoff(config, sid, { draft = false, ended = false }
     // What was asked and answered can be private, whichever folder it was said in: where anybody else can read the Space,
     // the note names the files edited and what is uncommitted, and nothing that was said, for a person and for a role.
     // Asked again before each such write, because somebody may have joined since; unknown readers count as others.
-    const filesOnly = !(state.private && (await onlyReader(config)));
+    // With saving turned off nothing that was said leaves this computer, whoever can read the Space.
+    const filesOnly = !(config.capture && state.private && (await onlyReader(config)));
     const edited = Object.keys(state.touched).length > 0;
     // A session that changed no file leaves no note for the others.
     if (filesOnly && saved.path === undefined && !edited && Object.keys(state.leases).length === 0) return { skipped: true, status: 0, conflicts: 0 };
@@ -1656,6 +1663,7 @@ export async function beforeEdit(config, input) {
     if (config.down) break;
   }
   const missed = config.down && !state.missedTold ? missedCheck(checks[0].rel) : "";
+  if (config.stalled) state.unreachableUntil = Date.now() + SLOW_BACKOFF_MS;
   if (config.down) {
     state.unreachableUntil = Date.now() + backoff(config);
     state.missedTold = true;
@@ -1713,6 +1721,7 @@ export async function afterEdit(config, input) {
       delete state.leases[own];
     }
   }
+  if (config.stalled) state.unreachableUntil = Date.now() + SLOW_BACKOFF_MS;
   if (config.down) state.unreachableUntil = Date.now() + backoff(config);
   saveState(config, sid, state);
 }
@@ -2303,7 +2312,7 @@ export function assignCheckout(options, env = process.env) {
   // A file that is a link into another joined folder is that folder's setup.
   const writable = (rel) => {
     const other = linkedCheckout(top, rel, env);
-    if (other !== undefined) warnings.push(`${rel} is a link into ${other}, which has joined itself. It was not changed.`);
+    if (other !== undefined) warnings.push(`${rel} is a link into ${other}, which is already joined. It was not changed.`);
     return other === undefined;
   };
   const useMcp = mcp !== "none" && writable(".mcp.json");
@@ -2311,7 +2320,7 @@ export function assignCheckout(options, env = process.env) {
   const useCodex = Boolean(options.codex) && writable(join(".codex", "config.toml")) && writable(join(".codex", "hooks.json"));
   const toml = join(top, ".codex", "config.toml");
   const inline = useCodex && existsSync(toml) ? inlineCodexServer(readFileSync(toml, "utf8")) : undefined;
-  if (inline !== undefined) throw new Error(`${toml} already sets \`mcp_servers.mirabase\` in line ${inline}, and Codex allows it only once. Write that server as a section, [mcp_servers.mirabase], or join with --no-codex`);
+  if (inline !== undefined) throw new Error(`${toml} already sets \`mcp_servers.mirabase\` on line ${inline}, and Codex allows it only once. Write that server as a [mcp_servers.mirabase] section, or join with --no-codex`);
   const own = ownServers(top, previous, { mcp: useMcp, codex: useCodex });
   const shim = writeHookShim(env);
   const agent = {
@@ -2352,7 +2361,7 @@ export function assignCheckout(options, env = process.env) {
   if (previous !== undefined && previous.at !== realOf(top)) forgetCheckout(previous.at, env);
   writeJson(join(top, AGENT_FILE), agent);
   const written = [AGENT_FILE];
-  warnings.push(...own.found.map((rel) => `${rel} already had a server named \`mirabase\`. It is replaced while this folder is joined. Its entry, with any key in it, is kept in ${checkoutsFile(env)}, and \`leave\` puts it back.`));
+  warnings.push(...own.found.map((rel) => `${rel} already had a server named \`mirabase\`. It is replaced while this folder is joined. That entry, including any key in it, is saved in ${checkoutsFile(env)}, and \`leave\` restores it.`));
   for (const line of lines) excludeLocally(top, line);
   if (useMcp) {
     const file = join(top, ".mcp.json");

@@ -609,7 +609,7 @@ function deleteKey(file) {
   unlinkSync(file);
   say(`Deleted ${file}. The key still works until revoked.`);
 }
-const sayUnusedKey = (file) => say(`${file} also has a key of yours, and no folder uses it. To delete it, run \`leave --delete-key "${file}"\`.`);
+const sayUnusedKey = (file) => say(`${file} also holds one of your keys, and no folder uses it. To delete it, run \`leave --delete-key "${file}"\`.`);
 /** Names the people's keys no folder uses, except those in `named`. */
 function sayUnusedKeys(named = new Set()) {
   const used = keysInUse();
@@ -617,10 +617,10 @@ function sayUnusedKeys(named = new Set()) {
 }
 /** Names the folders that are not there and have a server of the user's own in this computer's record, with any key in it. */
 function sayAway() {
-  for (const [at, r] of Object.entries(readCheckouts())) if (isJoined(r) && r.replaced !== undefined && !existsSync(at)) say(`${at} is not there. Its entry stays in ${checkoutsFile()}, because your own \`mirabase\` server is kept in it. When the folder is back, run \`leave\` in it. If it is gone for good, run \`leave --dir "${at}"\`.`);
+  for (const [at, r] of Object.entries(readCheckouts())) if (isJoined(r) && r.replaced !== undefined && !existsSync(at)) say(`${at} is not there. Its entry stays in ${checkoutsFile()}, because your own \`mirabase\` server is saved there. When the folder is back, run \`leave\` in it. If it is gone permanently, run \`leave --dir "${at}"\`.`);
 }
 function deleteNamedKey(file) {
-  if (!madeKeyFiles().includes(file)) fail(`${file} is not a key file that \`join\` or \`init\` made. Nothing was changed`);
+  if (!madeKeyFiles().includes(file)) fail(`${file} is not a key file created by \`join\` or \`init\`. Nothing was changed`);
   if (keysInUse().has(file)) fail(`folders on this computer still use ${file}. Nothing was changed`);
   deleteKey(file);
 }

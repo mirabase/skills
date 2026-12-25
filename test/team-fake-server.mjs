@@ -133,6 +133,9 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
 
     if (server.answerWith === 200) return send(res, 200, Buffer.from("<html>Sign in to this network</html>"), { "Content-Type": "text/html" });
     if (server.answerWith) return fail(res, server.answerWith, "test", "answered by the test");
+    // One route that fails while the others work: `(method, path) => status`.
+    const failing = server.failing?.(req.method, url.pathname);
+    if (failing) return fail(res, failing, "test", "answered by the test");
     const auth = /^Bearer (.+)$/u.exec(req.headers.authorization || "")?.[1];
     const key = auth && keys[auth];
     if (!key || key.revoked) return fail(res, 401, "unauthenticated", "missing or invalid API key");
@@ -179,6 +182,7 @@ export function createFakeMirabase({ keys, latencyMs = 0, features = { g1: true,
     if (ingestRoute && req.method === "POST") {
       const s = decodeURIComponent(ingestRoute[1]);
       if (!reaches(s)) return fail(res, 404, "not_found", "space not found");
+      if (space(s).members.get(key.principal_id)?.role === "viewer") return fail(res, 403, "forbidden", "viewers cannot write");
       ingested.push({ space: s, by: key.principal_id, text: JSON.stringify(await json(req)) });
       return send(res, 202, { id: id("ing") });
     }

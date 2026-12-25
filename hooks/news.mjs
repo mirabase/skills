@@ -14,7 +14,7 @@
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { oneLine, request, SLOW_BACKOFF_MS, spacePath } from "./team.mjs";
+import { failing, oneLine, request, SLOW_BACKOFF_MS, spacePath } from "./team.mjs";
 
 const LINES = 3;
 const CHARS = 600;
@@ -87,22 +87,32 @@ function stored(config, sid) {
  */
 export const serverQuiet = (config, sid) => (stored(config, sid)?.quietUntil ?? 0) > Date.now();
 
-function pause(config, sid, state, result) {
-  const misses = (state.misses ?? 0) + 1;
+/** The same, but only when the server itself failed, not when it answers and refuses this one list. */
+export const serverDown = (config, sid) => serverQuiet(config, sid) && stored(config, sid).refused !== true;
+
+/** `refused`: the server works and refuses the list of changes (see serverDown). */
+function pause(config, sid, state, result, refused = false) {
+  const misses = (state.refused === refused ? state.misses ?? 0 : 0) + 1;
   const first = [401, 403, 404].includes(result.status) ? REFUSED_BACKOFF_MS : result.error === "TimeoutError" ? SLOW_BACKOFF_MS : BACKOFF_MS;
-  save(config, sid, { ...state, misses, quietUntil: Date.now() + Math.max(first, Math.min(first * 3 ** (misses - 1), LONGEST_BACKOFF_MS)) });
+  save(config, sid, { ...state, misses, refused, quietUntil: Date.now() + Math.max(first, Math.min(first * 3 ** (misses - 1), LONGEST_BACKOFF_MS)) });
 }
 
+/** For a failed request to the list of changes: a status that says nothing about the rest of the server. */
+const feedRefused = (status) => status === 429 || (status >= 400 && !failing(status));
+
 /** Whether the last request of this session got no answer: the next one is a try, not worth a long wait. */
-export const serverMissed = (config, sid) => (stored(config, sid)?.misses ?? 0) > 0;
+export const serverMissed = (config, sid) => {
+  const state = stored(config, sid);
+  return state?.refused !== true && (state?.misses ?? 0) > 0;
+};
 
 /** For the hooks that ask something else than the feed: a failure starts the same pause, an answer ends it. */
 export function noteAnswer(config, sid, result) {
   if (!sid) return;
   const state = stored(config, sid);
-  if (result.status === 0) {
-    if (!serverQuiet(config, sid)) pause(config, sid, state ?? { apiUrl: config.apiUrl, space: config.space }, result);
-  } else if ((state?.misses ?? 0) > 0) save(config, sid, { ...state, quietUntil: 0, misses: 0 });
+  if (failing(result.status)) {
+    if (!serverDown(config, sid)) pause(config, sid, state ?? { apiUrl: config.apiUrl, space: config.space }, result);
+  } else if (serverMissed(config, sid)) save(config, sid, { ...state, quietUntil: 0, misses: 0 });
 }
 
 const SHAPES = [{ ops: true, exclude: true }, { ops: false, exclude: true }, { ops: false, exclude: false }];
@@ -137,7 +147,8 @@ export async function startNews(config, sid, who) {
     }
     if (!refusedParameter(result.status)) {
       const { apiUrl, space } = config;
-      pause(config, sid, { apiUrl, space, misses: stored(config, sid)?.misses }, result);
+      const { misses, refused } = stored(config, sid) ?? {};
+      pause(config, sid, { apiUrl, space, misses, refused }, result, feedRefused(result.status));
       return;
     }
   }
@@ -222,7 +233,7 @@ export async function checkNews(config, sid, { everyMs = 0 } = {}) {
     }
     if (!result.ok || !Array.isArray(result.json?.data) || typeof result.json.cursor !== "string") {
       if (page > 0) break;
-      pause(config, sid, { ...state, checkedAt: now }, result);
+      pause(config, sid, { ...state, checkedAt: now }, result, feedRefused(result.status));
       return "";
     }
     collect(state, result.json.data, items);
