@@ -29,7 +29,7 @@
 //   tag-like markup, and handed to the Agent inside a block marked as untrusted data. MIRABASE_RECALL=off skips it.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -98,7 +98,7 @@ export function addressProblem(apiUrl) {
 }
 
 /**
- * Where the plugin keeps its local state. Claude Code gives a plugin its own folder (CLAUDE_PLUGIN_DATA); hooks run from
+ * Where the plugin keeps its local state, except what the hooks of both kinds have to find (see `recordsDir` below). Claude Code gives a plugin its own folder (CLAUDE_PLUGIN_DATA); hooks run from
  * a project's settings or from Codex do not get one, so they use a folder of their own: next to the Claude Code
  * configuration in use (CLAUDE_CONFIG_DIR), or `~/.mirabase/codex` for Codex.
  */
@@ -152,6 +152,11 @@ export function settings(env = process.env, host = "claude") {
     taskContext: isOff(context) ? "off" : ON.includes(context) ? "on" : undefined,
     every: Number.isInteger(every) && every > 0 ? every : 20,
     dataDir: dataDirOf(env, host),
+    /**
+     * What was saved, what was said while saving was off and what the person was told: one folder for the plugin's own
+     * hooks and for those in a project's settings, which take over from each other when a folder joins or leaves.
+     */
+    recordsDir: dataDirOf({ ...env, CLAUDE_PLUGIN_DATA: undefined }, host),
     foreground: env.MIRABASE_HOOK_FOREGROUND === "1",
   };
 }
@@ -252,8 +257,8 @@ export function transcriptMessages(path, from = 0) {
     return [];
   }
   const messages = [];
-  for (const line of raw.split("\n").slice(from)) {
-    if (line.trim() === "") continue;
+  for (const [at, line] of raw.split("\n").entries()) {
+    if (at < from || line.trim() === "") continue;
     let row;
     try {
       row = JSON.parse(line);
@@ -276,6 +281,8 @@ export function transcriptMessages(path, from = 0) {
     }
     if (row.type !== "user" && row.type !== "assistant") continue;
     if (row.isSidechain === true || row.isMeta === true) continue;
+    // The summary of a compacted session retells what is above it, also what was said while saving was off.
+    if (row.isCompactSummary === true || row.isVisibleInTranscriptOnly === true) continue;
     const message = row.message;
     if (message === null || typeof message !== "object") continue;
     // What Claude Code itself wrote in the assistant's place ("Not logged in", an API error) was not said by anyone.
@@ -283,7 +290,7 @@ export function transcriptMessages(path, from = 0) {
     const content = said(textOf(message.content));
     if (content === "") continue;
     messages.push({
-      id: typeof row.uuid === "string" ? row.uuid : `line-${messages.length}`,
+      id: typeof row.uuid === "string" ? row.uuid : `line-${at}`,
       role: row.type,
       content,
       ...(typeof row.timestamp === "string" && !Number.isNaN(Date.parse(row.timestamp)) ? { timestamp: new Date(row.timestamp).toISOString() } : {}),
@@ -539,7 +546,7 @@ export async function sessionStartText(config, cwd = "", sessionId = "") {
 }
 
 const safeName = (value) => value.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
-const cursorFile = (config, sessionId) => join(config.dataDir, "sessions", `${safeName(sessionId)}.json`);
+const cursorFile = (config, sessionId) => join(config.recordsDir, "sessions", `${safeName(sessionId)}.json`);
 const refusalFile = (config, sessionId) => join(config.dataDir, "refused", `${safeName(sessionId)}.json`);
 
 /**
@@ -642,13 +649,13 @@ function readCursor(config, sessionId, messages) {
   const position = new Map(messages.map((message, index) => [message.id, index]));
   let files;
   try {
-    files = readdirSync(join(config.dataDir, "sessions")).filter((name) => name.endsWith(".json"));
+    files = readdirSync(join(config.recordsDir, "sessions")).filter((name) => name.endsWith(".json"));
   } catch {
     return undefined;
   }
   let best;
   for (const name of files) {
-    const cursor = cursorAt(join(config.dataDir, "sessions", name));
+    const cursor = cursorAt(join(config.recordsDir, "sessions", name));
     const at = cursor === undefined ? undefined : position.get(cursor.lastId);
     if (at === undefined || (best !== undefined && at <= best.at)) continue;
     best = { at, cursor: { conversation: name.slice(0, -".json".length), ...cursor } };
@@ -687,7 +694,7 @@ function batches(messages) {
 /** One process saves a session at a time: two hooks firing together would otherwise save the same turns twice. */
 function lock(config, sessionId) {
   const path = `${cursorFile(config, sessionId)}.lock`;
-  mkdirSync(join(config.dataDir, "sessions"), { recursive: true });
+  mkdirSync(join(config.recordsDir, "sessions"), { recursive: true });
   try {
     if (existsSync(path) && Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS) unlinkSync(path);
     closeSync(openSync(path, "wx"));
@@ -715,7 +722,7 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
     // One id for the conversation in every part, so the parts are listed and retrieved together (`session_id`).
     const conversation = cursor?.conversation ?? sessionId;
     let parts = cursor?.parts ?? 0;
-    const pending = batches(pendingMessages(messages, cursor?.lastId));
+    const pending = batches(pendingMessages(transcriptMessages(transcriptPath, offUntil(config, transcriptPath)), cursor?.lastId));
     // Asked before every save, not only at session start: a member may have joined the Space since.
     let target;
     if (pending.length > 0) {
@@ -763,7 +770,7 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
   return { saved };
 }
 
-const offFolder = (config) => join(config.dataDir, "off");
+const offFolder = (config) => join(config.recordsDir, "off");
 /** Longer than Claude Code keeps a transcript by default, so a session that is still there finds its mark. */
 const OFF_KEPT_MS = 60 * 24 * 3_600_000;
 
@@ -786,52 +793,87 @@ function transcriptLines(path) {
   }
 }
 
-/** Keeps how far the transcript went while saving was off, for the handoff of a session that goes on without it. */
-function markOff(config, sessionId, transcriptPath) {
+/**
+ * The sessions in which nothing was saved, as `{ session, mark, state, mode }`: the last line of the transcript then,
+ * whether saving is still off (`open`, or `turn` while a turn runs), and MIRABASE_CAPTURE. Who sets it to `on` after
+ * "not saved: others can read this Space" asks for that conversation: such a record does not count then.
+ */
+function offRecords(config) {
+  let names;
+  try {
+    names = readdirSync(offFolder(config));
+  } catch {
+    return [];
+  }
+  return names.flatMap((name) => {
+    try {
+      const record = JSON.parse(readFileSync(join(offFolder(config), name), "utf8"));
+      return record.mode === "auto" && config.captureMode === "on" ? [] : [{ ...record, session: name.slice(0, -".json".length) }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * Keeps what was said while nothing is saved out of later saves and handoffs. While saving is off, or the person was
+ * told that this conversation is not saved, each hook records that and how far the transcript went. The first hook after
+ * that passes over what the transcript holds by then: a session that was killed during a turn did not say how far it
+ * went. A fork finds the record of the session it comes from.
+ */
+function followOff(config, event, { sessionId, transcriptPath }) {
+  if (!sessionId) return;
+  const records = offRecords(config);
+  const own = records.find((r) => r.session === safeName(sessionId));
+  const silent = !config.capture || sharedInSession(config, sessionId);
+  const open = (own === undefined ? records : [own]).filter((r) => r.state !== undefined);
+  if (!silent && open.length === 0) return;
   const lines = transcriptLines(transcriptPath).filter((line) => line.trim() !== "");
-  const last = lines.findLast((line) => line.includes('"uuid"')) ?? lines.at(-1);
-  if (last === undefined) return;
+  const end = lines.findLast((line) => line.includes('"uuid"')) ?? lines.at(-1);
+  const last = end === undefined ? undefined : lineMark(end);
+  const starting = event === "session-start" || event === "user-prompt";
+  let record;
+  if (silent) {
+    const state = event === "user-prompt" ? "turn" : ["stop", "session-end"].includes(event) ? "open" : own?.state ?? "open";
+    // At a start the transcript can still be another session's part, copied for a fork.
+    record = { mark: starting ? own?.mark : last ?? own?.mark, state, mode: own !== undefined && own.mode !== "auto" ? own.mode : config.captureMode };
+  } else {
+    const from = own ?? open.find((r) => lines.some((line) => line.includes(JSON.stringify(r.session)) || (r.mark !== undefined && line.includes(r.mark))));
+    if (from === undefined || last === undefined) return;
+    record = { mark: starting || from.state === "turn" || from.mark === undefined ? last : from.mark, mode: from.mode };
+  }
   try {
     mkdirSync(offFolder(config), { recursive: true, mode: 0o700 });
     for (const name of readdirSync(offFolder(config))) {
       const file = join(offFolder(config), name);
       if (Date.now() - statSync(file).mtimeMs > OFF_KEPT_MS) unlinkSync(file);
     }
-    writeFileSync(join(offFolder(config), `${safeName(sessionId)}.txt`), lineMark(last), { mode: 0o600 });
+    writeFileSync(join(offFolder(config), `${safeName(sessionId)}.json`), JSON.stringify(record), { mode: 0o600 });
   } catch {
     // Nowhere to keep it.
   }
 }
 
-/** The line of a transcript where what was said while saving was off ends; 0 when it never was. */
+/** The line of a transcript where what was said while nothing was saved ends; 0 when that never was. */
 function offUntil(config, transcriptPath) {
-  let marks;
-  try {
-    marks = new Set(readdirSync(offFolder(config)).map((name) => readFileSync(join(offFolder(config), name), "utf8")));
-  } catch {
-    return 0;
-  }
+  const marks = new Set(offRecords(config).map((r) => r.mark).filter(Boolean));
   return transcriptPath && marks.size > 0 ? transcriptLines(transcriptPath).findLastIndex((line) => line.trim() !== "" && marks.has(lineMark(line))) + 1 : 0;
 }
 
-/**
- * With saving turned off: what was said until now is passed over, so that it is not saved either when the session goes on
- * without `off` later.
- */
-function passOver(config, { sessionId, transcriptPath }) {
-  if (!sessionId || !transcriptPath) return;
-  markOff(config, sessionId, transcriptPath);
-  const messages = transcriptMessages(transcriptPath);
-  if (messages.length === 0) return;
-  const unlock = lock(config, sessionId);
-  if (unlock === undefined) return;
+/** Moves what an earlier version kept in the plugin's own folder about saved sessions to where all hooks look. */
+function bringRecords(config) {
+  const from = join(config.dataDir, "sessions");
+  const to = join(config.recordsDir, "sessions");
+  if (from === to || !existsSync(from)) return;
   try {
-    const cursor = readCursor(config, sessionId, messages);
-    writeFileSync(cursorFile(config, sessionId), JSON.stringify({
-      last_id: messages[messages.length - 1].id, parts: cursor?.parts ?? 0, ...(cursor === undefined || cursor.conversation === sessionId ? {} : { conversation: cursor.conversation }),
-    }));
-  } finally {
-    unlock();
+    mkdirSync(to, { recursive: true });
+    for (const name of readdirSync(from)) {
+      if (name.endsWith(".json") && !existsSync(join(to, name))) copyFileSync(join(from, name), join(to, name));
+      unlinkSync(join(from, name));
+    }
+    rmdirSync(from);
+  } catch {
+    // The next hook goes on with it.
   }
 }
 
@@ -839,7 +881,7 @@ function passOver(config, { sessionId, transcriptPath }) {
 export function shouldSave(config, event, { sessionId, transcriptPath }) {
   if (config.apiKey === "" || !config.capture || config.apiProblem !== undefined || !sessionId || !transcriptPath || refusedInSession(config, sessionId) || sharedInSession(config, sessionId)) return false;
   const messages = transcriptMessages(transcriptPath);
-  const pending = pendingMessages(messages, readCursor(config, sessionId, messages)?.lastId).length;
+  const pending = pendingMessages(transcriptMessages(transcriptPath, offUntil(config, transcriptPath)), readCursor(config, sessionId, messages)?.lastId).length;
   return event === "stop" ? pending >= config.every : pending > 0;
 }
 
@@ -862,12 +904,12 @@ function flag(args, name) {
 
 // ---------- what the person is told ----------
 
-const toldFile = (config) => join(config.dataDir, "told.json");
+const toldFile = (config) => join(config.recordsDir, "told.json");
 /**
  * What happened to a conversation and the person was not told: a save into a Space, or one that was refused (`status`).
  * One file for each address, Space and group of readers: `{ apiUrl, space, id, name, readers, status, session }`.
  */
-const untoldFolder = (config) => join(config.dataDir, "untold");
+const untoldFolder = (config) => join(config.recordsDir, "untold");
 const markOf = (about) => createHash("sha256").update(about).digest("hex").slice(0, 16);
 /**
  * One mark for each address, Space and group of readers, and one each for "not saving there" and "could not save". Without
@@ -893,7 +935,7 @@ function markTold(config, mark, over = []) {
   // Nobody sees what a run without a person prints: the next session with one still has to say it.
   if (config.unattended) return;
   try {
-    mkdirSync(config.dataDir, { recursive: true });
+    mkdirSync(config.recordsDir, { recursive: true });
     writeFileSync(toldFile(config), JSON.stringify([...readTold(config).filter((m) => m !== mark && !over.includes(m)), mark].slice(-100)), { mode: 0o600 });
   } catch {
     // It cannot be remembered: once at each start is too often, and never is worse.
@@ -1241,6 +1283,7 @@ async function main(event, args, preset) {
   // The hooks are written into the project's settings when the team was set up; the plugin's own copy then steps aside
   // while that copy can run, so each event runs once. A settings copy left behind after the team was removed, or one in
   // a checkout this machine never assigned, steps aside the other way.
+  bringRecords(config);
   if (trusted && team.settingsHooksRun(found) && !viaSettings) return;
   if (!trusted && viaSettings) return;
   config = withTeam(config, where, host);
@@ -1254,10 +1297,12 @@ async function main(event, args, preset) {
     const text = config.team ? await teamSessionStartText(config, session.cwd, session.sessionId) : await sessionStartText(config, session.cwd, session.sessionId);
     const suggested = config.team || found?.untrusted ? undefined : openSuggestion(where);
     answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime ? TOOLS_NEXT_TIME : ""].filter(Boolean).join("\n"), config.shown);
+    followOff(config, event, session);
     await tidyLeases(config, session);
     return;
   }
   if (event === "user-prompt") {
+    followOff(config, event, session);
     answer(host, "UserPromptSubmit", await promptText(config, input, session.sessionId));
     return;
   }
@@ -1284,6 +1329,7 @@ async function main(event, args, preset) {
     return;
   }
   if (!["stop", "pre-compact", "session-end"].includes(event)) return;
+  followOff(config, event, session);
   let report = "";
   try {
     if (config.team) {
@@ -1298,7 +1344,6 @@ async function main(event, args, preset) {
     }
     if (event === "stop" && report === "") report = untoldNotice(config, session.sessionId);
     if (event === "stop") await startTaskCapture(config, session);
-    if (!config.capture) passOver(config, session);
     if (!shouldSave(config, event, session)) return;
     if (config.foreground) {
       await upload(config, session);

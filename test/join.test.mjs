@@ -119,7 +119,7 @@ test("one command turns an empty home into a connected checkout", async () => {
   const joined = await joinIt(amy, "--key-file", file);
   assert.equal(joined.code, 0, joined.stderr);
   assert.match(joined.stdout, /^Joined: you are amy \(amy@[0-9a-f]{4}\.web\) in "Design", 6 members\. On in this folder: shared memory, what others change, a warning when two people edit one file\.\n/u);
-  assert.match(joined.stdout, /Members can see your name here, the files you edit, and, for a session that edited files, a note naming those files\..*What you ask and what is answered is not shared\./u);
+  assert.match(joined.stdout, /Members can see your name here, the files you edit, and, for a session that edited files, a note naming those files\..*Your questions and answers are not shared unless you set MIRABASE_CAPTURE=on\./u);
 
   const stored = join(amy.home, ".config", "mirabase", "team", DESIGN, "member.env");
   assert.equal(statSync(stored).mode & 0o777, 0o600);

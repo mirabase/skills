@@ -87,7 +87,10 @@ test("another session differs in the last line only", async () => {
 });
 
 test("what changes least comes first, and who is editing what gets in even where little fits", async () => {
-  const codex = JSON.parse((await hook("session-start", start, { args: ["--via", "settings", "--host", "codex"] })).stdout).hookSpecificOutput.additionalContext;
+  const inCodex = () => hook("session-start", start, { args: ["--via", "settings", "--host", "codex"] });
+  // The first one also tells the person where conversations are saved.
+  await inCodex();
+  const codex = JSON.parse((await inCodex()).stdout).hookSpecificOutput.additionalContext;
   const claude = (await hook("session-start", start)).stdout;
   for (const text of [codex, claude]) {
     const order = ["## The Spaces this key reaches", "## What Mirabase remembers", "## Files other sessions on your checkout"].map((h) => text.indexOf(h));

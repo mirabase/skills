@@ -248,7 +248,7 @@ test("as Claude Code runs it, the hook returns at once and a detached process do
   assert.equal(JSON.parse(ingested()[0].body).session_id, "sess-bg");
   // The worker still writes the cursor and drops its lock after the server answered: wait for it, or the next test's
   // cleanup removes the folder while the worker writes into it (ENOTEMPTY).
-  const sessions = join(work, "data", "sessions");
+  const sessions = join(work, ".mirabase", "claude-code", "sessions");
   const finished = () => existsSync(join(sessions, "sess-bg.json")) && !existsSync(join(sessions, "sess-bg.json.lock"));
   for (let waited = 0; !finished() && waited < 5_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(finished(), "the worker moved the cursor and released its lock");
@@ -564,7 +564,7 @@ test("the key is written nowhere", async () => {
   const path = transcript(user("u1", "hello"), assistant("a1", [{ type: "text", text: "hi" }]));
   await run("session-start", { session_id: "sess-7" });
   await run("session-end", { session_id: "sess-7", transcript_path: path });
-  const cursor = readFileSync(join(work, "data", "sessions", "sess-7.json"), "utf8");
+  const cursor = readFileSync(join(work, ".mirabase", "claude-code", "sessions", "sess-7.json"), "utf8");
   assert.equal(cursor.includes(KEY), false);
   assert.deepEqual(Object.keys(JSON.parse(cursor)).sort(), ["last_id", "saved_at"]);
   const log = join(work, "data", "hook.log");
@@ -696,7 +696,7 @@ test("an address the key must not be sent to gets no request", async () => {
     assert.deepEqual(await run("session-end", { session_id: "sess-plain", transcript_path: path }, env), { code: 0, stdout: "", stderr: "" });
     assert.deepEqual(await run("stop", { session_id: "sess-plain", transcript_path: path }, env), { code: 0, stdout: "", stderr: "" });
   }
-  assert.equal(existsSync(join(work, "data", "sessions", "sess-plain.json")), false);
+  assert.equal(existsSync(join(work, ".mirabase", "claude-code", "sessions", "sess-plain.json")), false);
 });
 
 test("the folder loader refuses the same addresses before it reads a file", async () => {

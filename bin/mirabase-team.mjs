@@ -470,7 +470,7 @@ async function joinTeam(opts) {
   if (!top) say("This folder is not in a git repository, so you are not warned when two people edit one file here. Files in the Space itself are still protected.");
   if (readOnly) say("This key can only read: your notes and edits are not shared.");
   else if (folder !== undefined) say(`You write only in ${folder}. You are warned about other people's edits, but they are not told which files you edit, and no note is left when a session ends: tell them yourself.`);
-  else if (readers !== 1) say("Members can see your name here, the files you edit, and, for a session that edited files, a note naming those files. MIRABASE_HANDOFF=off leaves the note out. What you ask and what is answered is not shared.");
+  else if (readers !== 1) say("Members can see your name here, the files you edit, and, for a session that edited files, a note naming those files. MIRABASE_HANDOFF=off leaves the note out. Your questions and answers are not shared unless you set MIRABASE_CAPTURE=on.");
   say(`Start a new session here. Accept the one-time prompt from Claude Code to use this folder's \`mirabase\` server.${codex ? ` Codex: start it with \`${SELF} run -- codex\`, and accept its hooks when it asks.` : ""}`);
   if (earlierKey !== undefined && madeKeyFiles().includes(earlierKey) && !keysInUse().has(earlierKey)) sayUnusedKey(earlierKey);
   if (unnamed) warn(`your name does not fit in letters and digits, so you are shown as ${person}. Run this again with --name <short name> to change it.`);

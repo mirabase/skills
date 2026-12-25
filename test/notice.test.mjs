@@ -126,7 +126,7 @@ test("with saving off, a folder joined to your own Space keeps nothing that was 
     const notes = handoffs("col_amy");
     assert.ok(notes.some((text) => text.includes("a.js")), value);
     assert.doesNotMatch(notes.join("\n"), /SECRET/u, value);
-    const kept = spawnSync("grep", ["-rl", "SECRET", join(amy.home, "data"), join(amy.home, ".config")], { encoding: "utf8" }).stdout;
+    const kept = spawnSync("grep", ["-rl", "SECRET", join(amy.home, "data"), join(amy.home, ".mirabase"), join(amy.home, ".config")], { encoding: "utf8" }).stdout;
     assert.equal(kept, "", value);
   }
 });
@@ -202,7 +202,7 @@ test("somebody who joins during the session is told about at the next stop", asy
   for (const env of [{ MIRABASE_CAPTURE: "on" }, { MIRABASE_CAPTURE: "on", MIRABASE_SPACE: "col_amy" }]) {
     const id = env.MIRABASE_SPACE ?? "default";
     fake.spaces.get("col_amy").members.delete("prn_bo");
-    rmSync(join(amy.home, "data"), { recursive: true, force: true });
+    for (const name of ["data", ".mirabase"]) rmSync(join(amy.home, name), { recursive: true, force: true });
     assert.match((await amy.start(id, env)).shown, /You are the only member/u);
     fake.describe("col_amy", { members: { prn_amy: { role: "owner" }, prn_bo: { role: "viewer" } } });
     await amy.stop(id, env, "one");
@@ -298,6 +298,122 @@ test("what was said while saving was off does not get into the handoff of a sess
   }
 });
 
+test("the summary of a compacted session does not save what was said while saving was off", async () => {
+  const amy = await person(AMY);
+  const off = { MIRABASE_CAPTURE: "off" };
+  await amy.start("z1", off);
+  await amy.stop("z1", off, "SECRET one");
+  await amy.end("z1", off);
+  const file = amy.said("z1");
+  await amy.hook("session-start", { session_id: "z1", source: "resume", transcript_path: file });
+  await amy.stop("z1", {}, "two");
+  await amy.hook("pre-compact", { session_id: "z1", transcript_path: file });
+  appendFileSync(file, `${JSON.stringify({ type: "user", uuid: "z1-summary", isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { role: "user", content: "This session is being continued. Summary: the user asked SECRET one" } })}\n`);
+  await amy.hook("session-start", { session_id: "z1", source: "compact", transcript_path: file });
+  await amy.stop("z1", {}, "three");
+  const saved = fake.ingested.map((i) => i.text).join("\n");
+  assert.ok(saved.includes("two") && saved.includes("three"), saved);
+  assert.doesNotMatch(saved, /SECRET/u);
+});
+
+test("a session killed during a turn with saving off: that turn is not saved or handed off when it goes on", async () => {
+  const off = { MIRABASE_CAPTURE: "off" };
+  for (const [space, next, earlier] of [[undefined, "same", 0], ["col_amy", "same", 1], [undefined, "fork", 0], ["col_amy", "fork", 1]]) {
+    fake.ingested.length = 0;
+    const amy = await person(AMY, space);
+    const id = `kill-${n}-0000`;
+    const what = `${space} ${next} ${earlier}`;
+    await amy.start(id, off);
+    for (let i = 0; i < earlier; i += 1) await amy.stop(id, off, `SECRET ${i}`);
+    await amy.hook("user-prompt", { session_id: id, transcript_path: join(amy.home, `${id}.jsonl`), prompt: "SECRET q" }, off);
+    const file = amy.said(id, "SECRET q");
+    // No stop and no session end. A fork names the session it comes from.
+    const after = next === "fork" ? `fork-${n}-0000` : id;
+    const copy = join(amy.home, `${after}.jsonl`);
+    writeFileSync(copy, readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => `${JSON.stringify({ ...JSON.parse(line), forkedFrom: { sessionId: id } })}\n`).join(""));
+    await amy.hook("session-start", { session_id: after, source: "resume", transcript_path: copy });
+    writeFileSync(join(amy.dir, "a.js"), "x\n");
+    await amy.hook("post-tool", edit(amy, "a.js", after));
+    await amy.stop(after, {}, "open");
+    await amy.end(after, {}, "last");
+    const saved = fake.ingested.map((i) => i.text).join("\n");
+    assert.ok(saved.includes("open") && saved.includes("last"), `${what}: ${saved}`);
+    assert.doesNotMatch(`${saved}\n${space === undefined ? "" : handoffs(space).join("\n")}`, /SECRET/u, what);
+  }
+});
+
+test("a join or a leave between: what was said while off stays unsaved, and nothing is saved twice", async () => {
+  const off = { MIRABASE_CAPTURE: "off" };
+  const key = { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API };
+  for (const joinedFirst of [false, true]) {
+    fake.ingested.length = 0;
+    const amy = await person(AMY);
+    const file = join(amy.home, "me.env");
+    writeFileSync(file, `MIRABASE_API_KEY=${AMY}\nMIRABASE_API_URL=${API}\n`, { mode: 0o600 });
+    const change = async (join) => assert.equal((await run(amy.dir, amy.home, [CLI, ...(join ? ["join", "--no-codex", "--space", "col_amy", "--key-file", file] : ["leave"])])).code, 0);
+    // The hooks in the project's settings get no folder from Claude Code, and those of the plugin do.
+    const hook = (joined, event, id, env) => run(amy.dir, amy.home, [HOOK, event, ...(joined ? ["--via", "settings"] : [])], { cwd: amy.dir, session_id: id, transcript_path: join(amy.home, `${id}.jsonl`) }, { ...key, ...(joined ? { CLAUDE_PLUGIN_DATA: "" } : {}), ...env });
+    if (joinedFirst) await change(true);
+    amy.said("s1", "SECRET one");
+    await hook(joinedFirst, "stop", "s1", off);
+    await hook(joinedFirst, "session-end", "s1", off);
+    amy.said("s2", "usual");
+    await hook(joinedFirst, "session-end", "s2");
+    await change(!joinedFirst);
+    for (const id of ["s1", "s2"]) {
+      amy.said(id, `later ${id}`);
+      await hook(!joinedFirst, "session-end", id);
+    }
+    const saved = fake.ingested.map((i) => i.text).join("\n");
+    assert.ok(saved.includes("later s1") && saved.includes("later s2"), saved);
+    assert.doesNotMatch(saved, /SECRET/u);
+    assert.equal(saved.match(/answer to usual/gu).length, 1);
+  }
+});
+
+test("records that an earlier version kept in the plugin's own folder are found", async () => {
+  const amy = await person(AMY);
+  const file = amy.said("o1", "one");
+  mkdirSync(join(amy.home, "data", "sessions"), { recursive: true });
+  writeFileSync(join(amy.home, "data", "sessions", "o1.json"), JSON.stringify({ last_id: "o1-one-assistant", saved_at: "2026-12-20T10:00:00.000Z" }));
+  await amy.hook("session-start", { session_id: "o1", source: "resume", transcript_path: file });
+  await amy.end("o1", {}, "two");
+  assert.equal(fake.ingested.length, 1);
+  assert.doesNotMatch(fake.ingested[0].text, /answer to one/u);
+});
+
+test("what was said while the screen said it is not saved stays unsaved when the key may write later", async () => {
+  const vic = await person(VIC);
+  const env = { MIRABASE_CAPTURE: "on", MIRABASE_SPACE: "col_team" };
+  assert.match((await vic.start("k1", env)).shown, /is not saving this conversation/u);
+  await vic.stop("k1", env, "SECRET one");
+  fake.describe("col_team", { members: { prn_amy: { role: "editor" }, prn_vic: { role: "editor" } } });
+  assert.match((await vic.hook("session-start", { session_id: "k1", source: "compact", transcript_path: vic.said("k1") }, env)).shown, /is saving this conversation/u);
+  await vic.stop("k1", env, "two");
+  assert.equal(fake.ingested.length, 1);
+  assert.match(fake.ingested[0].text, /two/u);
+  assert.doesNotMatch(fake.ingested[0].text, /SECRET/u);
+});
+
+test("not saved because others can read the Space: `on` saves the whole conversation, being alone there only the rest", async () => {
+  for (const later of ["on", "alone"]) {
+    fake.ingested.length = 0;
+    fake.describe("col_amy", { members: { prn_amy: { role: "owner" }, prn_bo: { role: "viewer" } } });
+    const amy = await person(AMY);
+    const id = `shared-${later}`;
+    assert.match((await amy.start(id)).stdout, /this conversation is not saved: "Amy" is shared by 2 members/u);
+    await amy.stop(id, {}, "one");
+    assert.equal(fake.ingested.length, 0);
+    if (later === "alone") fake.spaces.get("col_amy").members.delete("prn_bo");
+    const env = later === "on" ? { MIRABASE_CAPTURE: "on" } : {};
+    await amy.hook("session-start", { session_id: id, source: "resume", transcript_path: amy.said(id) }, env);
+    await amy.stop(id, env, "two");
+    const saved = fake.ingested.map((i) => i.text).join("\n");
+    assert.ok(saved.includes("answer to two"), saved);
+    assert.equal(saved.includes("answer to one"), later === "on");
+  }
+});
+
 test("the default Space is called that when its name could not be read", async () => {
   const amy = await person(AMY);
   fake.server.failing = (method, path) => (path === "/v2/spaces" ? 403 : undefined);
@@ -312,5 +428,5 @@ test("the agent and the person are told when saving happens and how to turn it o
   assert.match(start.shown, /set MIRABASE_CAPTURE=off in your shell and restart Claude Code\./u);
   const wrong = await amy.start("w2", { MIRABASE_CAPTURE: "ture" });
   assert.match(wrong.shown, /MIRABASE_CAPTURE is set to "ture"\..*Unset it.*nobody else can read.*restart Claude Code\./u);
-  assert.ok(existsSync(join(amy.home, "data", "told.json")) && JSON.parse(readFileSync(join(amy.home, "data", "told.json"), "utf8")).length === 2);
+  assert.ok(existsSync(join(amy.home, ".mirabase", "claude-code", "told.json")) && JSON.parse(readFileSync(join(amy.home, ".mirabase", "claude-code", "told.json"), "utf8")).length === 2);
 });
