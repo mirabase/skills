@@ -2278,10 +2278,10 @@ function sharedGit(root) {
   }
 }
 
-/** The main folder of a linked worktree; undefined for any other folder. */
+/** The main folder of a linked worktree; undefined for any other folder, and for a worktree of a bare repository, which has none. */
 export function mainFolder(root) {
   const shared = sharedGit(root);
-  return shared === undefined || dirname(shared) === realOf(root) ? undefined : dirname(shared);
+  return shared === undefined || basename(shared) !== ".git" || dirname(shared) === realOf(root) ? undefined : dirname(shared);
 }
 
 /**
@@ -2406,11 +2406,14 @@ export function ownServerNote(dir, env = process.env) {
   } catch {
     // Said again next time.
   }
-  const own = untold.filter(({ closed, missing }) => !closed && !missing);
+  const { mcp, hooks } = found.agent;
+  // The choices of the main folder, which agent.json has from there.
+  const again = record.person === undefined ? `assign --role ${record.role} --codex${mcp === "env" || mcp === "none" ? ` --mcp ${mcp}` : ""}` : "join";
+  const command = `${teamCommand()} ${again}${hooks === "plugin" ? " --hooks plugin" : ""}`;
   return [
-    ...(own.length === 0 ? [] : [`Mirabase: this worktree joined, but its ${own.map((s) => serverPlace(s.rel, s)).join(" and ")} already had a \`mirabase\` server that this plugin did not write. It was left unchanged, so the \`mirabase\` tools here come from that server. Tell the user once.`]),
+    ...untold.filter(({ closed, missing }) => !closed && !missing).map((s) => `Mirabase: this worktree joined, but ${serverPlace(s.rel, s)} already had a \`mirabase\` server entry. The plugin did not write it in this worktree and left the file unchanged, so ${s.kind === "codex" ? "Codex" : "Claude Code"} uses that entry here. Tell the user once.`),
     ...untold.filter(({ closed }) => closed).map(({ rel }) => `Mirabase: this worktree joined, but its ${rel} defines all MCP servers on one line. Mirabase was not added, so Codex has no \`mirabase\` tools here. Tell the user once.`),
-    ...untold.filter(({ missing }) => missing).map(({ rel }) => `Mirabase: this worktree joined. Its ${rel} has no Mirabase server and was left unchanged, so Codex has no \`mira.*\` tools here. Run \`${teamCommand()} ${record.person === undefined ? `assign --role ${record.role} --codex` : "join"}\` in this worktree to add them. Tell the user once.`),
+    ...untold.filter(({ missing }) => missing).map(({ rel }) => `Mirabase: this worktree joined. Its ${rel} has no Mirabase server and was left unchanged, so Codex has no \`mira.*\` tools here. Run \`${command}\` in this worktree to add them. Tell the user once.`),
   ].join("\n");
 }
 

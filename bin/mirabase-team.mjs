@@ -523,7 +523,7 @@ async function leave(opts) {
     if (found?.untrusted) {
       const tracked = spawnSync("git", ["ls-files", "--error-unmatch", AGENT_FILE], { cwd: found.root }).status === 0;
       fail(tracked ? `${found.file} was not made on this computer: it came with the repository and is already ignored. Nothing was changed`
-        : `${found.file} was not created for this folder on this computer, so the hooks already ignore it. Nothing was changed. If this folder is a copy of a joined folder, its .mcp.json can still use that folder's key. To disconnect the copy, delete its .mirabase folder and remove the \`mirabase\` server from .mcp.json and .codex/config.toml.`);
+        : `${found.file} was not created for this folder on this computer, so the hooks already ignore it. Nothing was changed. If this folder is a copy of a joined folder, its .mcp.json can still use that folder's key. To disconnect this copy, delete .mirabase/agent.json and remove the \`mirabase\` server from .mcp.json and .codex/config.toml.`);
     }
     if (found === undefined) {
       // The key this folder used, kept when it left.

@@ -667,8 +667,8 @@ test("a worktree that joins by itself leaves a server of the project's own alone
   const first = await pc.session(tree);
   assert.deepEqual([first.code, first.err], [0, ""]);
   assert.match(first.out, /you are .*tree in Space/u);
-  assert.match(first.out, /\.mcp\.json[^\n]*own\.example/u);
-  assert.match(first.out, /config\.toml[^\n]*own\.example/u);
+  assert.match(first.out, /\.mcp\.json[^\n]*own\.example[^\n]*Claude Code uses that entry/u);
+  assert.match(first.out, /config\.toml[^\n]*own\.example[^\n]*Codex uses that entry/u);
   assert.doesNotMatch((await pc.session(tree)).out, /own\.example/u);
   const same = () => {
     assert.deepEqual(json(tree, ".mcp.json"), OWN_MCP);
@@ -924,6 +924,48 @@ test("join and assign in a worktree say when Codex runs no hooks there", async (
   assert.doesNotMatch((await pc.tryAssign(tree)).err, /Codex/u);
   assert.doesNotMatch((await pc.join(a)).err, /Codex/u);
   assert.doesNotMatch((await pc.join(tree)).err, /Codex/u);
+  // Seen with codex-cli 0.166.0: a worktree of a bare repository has no main folder and runs its own hooks.
+  const hub = join(pc.home, "hub");
+  git(pc.home, "clone", "-q", "--bare", a, join(hub, ".bare"));
+  git(join(hub, ".bare"), "worktree", "add", "-q", "-b", "one", join(hub, "one"));
+  assert.doesNotMatch((await pc.join(join(hub, "one"))).err, /Codex/u);
+  assert.match((await pc.start(join(hub, "one"), [HOOK, "session-start", "--host", "codex"], { session_id: "hub", source: "startup", cwd: join(hub, "one") })).out, /^$/u);
+});
+
+test("a worktree whose config.toml has the plugin's server from a commit: the first session says that only of Codex", async () => {
+  const pc = computer();
+  const a = pc.repo("a");
+  await pc.join(a, "col_design", "--hooks", "plugin");
+  git(a, "add", "-f", ".codex/config.toml");
+  git(a, "commit", "-qm", "codex");
+  const tree = worktree(pc, a);
+  const first = (await pc.session(tree)).out;
+  assert.equal(asksFor(tree), tree);
+  assert.match(first, /config\.toml[^\n]*did not write it in this worktree[^\n]*Codex uses that entry/u);
+  assert.doesNotMatch(first, /Claude Code uses that entry|tools here come from/u);
+});
+
+test("the assign that a worktree's first session suggests keeps the choices of the main folder", async () => {
+  for (const choices of [["--mcp", "none", "--hooks", "plugin"], ["--mcp", "env", "--hooks", "plugin"], []]) {
+    const pc = computer();
+    const a = pc.repo("a");
+    // A worktree gets the file as it is committed here.
+    git(a, "add", "-f", ".codex/config.toml");
+    git(a, "commit", "-qm", "codex");
+    assert.equal((await pc.tryAssign(a, "--codex", ...choices)).code, 0);
+    mkdirSync(join(pc.team, "col_design"), { recursive: true });
+    writeFileSync(join(pc.team, "col_design", "worker.env"), text(pc.home, "me.env"), { mode: 0o600 });
+    const tree = worktree(pc, a);
+    // Without a choice the hooks are in the main folder's settings, which Claude Code reads in a worktree too.
+    const { out } = await pc.start(tree, [HOOK, "session-start", ...(choices.length === 0 ? ["--via", "settings"] : [])], { session_id: "s", source: "startup", cwd: tree });
+    const command = / assign (--role worker --codex[^`]*)`/u.exec(out)?.[1];
+    assert.equal(command, ["--role", "worker", "--codex", ...choices].join(" "), out);
+    const done = await pc.cli(tree, "assign", ...command.split(" "), "--space", "col_design", "--api-url", API);
+    assert.equal(done.code, 0, done.err);
+    assert.match(text(tree, ".codex", "config.toml"), SECTION);
+    assert.equal(existsSync(join(tree, ".claude", "settings.local.json")), choices.length === 0);
+    assert.equal(existsSync(join(tree, ".mcp.json")), !choices.includes("none"));
+  }
 });
 
 // The desktop app starts a session in a worktree with the main folder as its project: Claude Code then reads settings and
@@ -967,6 +1009,8 @@ test("leave in a copied folder says what the folder is, and does not blame the r
   assert.equal(refused.code, 1);
   assert.match(refused.err, /was not created for this folder[^\n]*copy of a joined folder/u);
   assert.doesNotMatch(refused.err, /repository/u);
+  // The folder can hold a project.json of the repository.
+  assert.match(refused.err, /delete \.mirabase\/agent\.json/u);
   assert.ok(existsSync(join(copied, ".mirabase", "agent.json")));
   git(copied, "add", "-f", ".mirabase/agent.json");
   assert.match((await pc.cli(copied, "leave")).err, /came with the repository/u);
