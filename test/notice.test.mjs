@@ -271,6 +271,33 @@ test("what was said while saving was off is not saved when the session goes on w
   assert.doesNotMatch(fake.ingested[0].text, /SECRET|part 2/u);
 });
 
+test("what was said while saving was off does not get into the handoff of a session that goes on without it", async () => {
+  const off = { MIRABASE_CAPTURE: "off" };
+  for (const next of ["quits", "goes on", "is forked"]) {
+    const amy = await person(AMY, "col_amy");
+    const id = `plan-${n}-0000`;
+    await amy.start(id, off);
+    writeFileSync(join(amy.dir, "a.js"), "x\n");
+    await amy.hook("post-tool", edit(amy, "a.js", id), off);
+    const file = amy.said(id, "SECRET question");
+    appendFileSync(file, `${JSON.stringify({ type: "assistant", uuid: `${id}-plan`, sessionId: id, message: { role: "assistant", content: [{ type: "tool_use", name: "TodoWrite", input: { todos: [{ content: "SECRET step", status: "pending" }] } }] } })}\n`);
+    for (const event of ["stop", "session-end"]) await amy.hook(event, { session_id: id, transcript_path: file, last_assistant_message: "SECRET reply" }, off);
+    // A fork has an id of its own and repeats the earlier rows with their ids.
+    const after = next === "is forked" ? `fork-${n}-0000` : id;
+    const copy = join(amy.home, `${after}.jsonl`);
+    writeFileSync(copy, readFileSync(file, "utf8").replaceAll(`"sessionId":"${id}"`, `"sessionId":"${after}"`));
+    await amy.start(after);
+    await amy.hook("post-tool", edit(amy, "a.js", after));
+    if (next !== "quits") amy.said(after, "open question");
+    await amy.hook("session-end", { session_id: after, transcript_path: copy });
+    const notes = handoffs("col_amy").join("\n");
+    assert.match(notes, /a\.js/u, next);
+    assert.doesNotMatch(notes, /SECRET/u, next);
+    assert.equal(notes.includes("answer to open question"), next !== "quits", next);
+    fake.spaces.get("col_amy").files.clear();
+  }
+});
+
 test("the default Space is called that when its name could not be read", async () => {
   const amy = await person(AMY);
   fake.server.failing = (method, path) => (path === "/v2/spaces" ? 403 : undefined);

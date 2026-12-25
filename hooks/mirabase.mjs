@@ -241,9 +241,10 @@ function codexMessage(row) {
 
 /**
  * The messages of a transcript, oldest first. The file's format is not a documented contract, so every
- * field is optional here: a line that does not look like a user or assistant message is skipped.
+ * field is optional here: a line that does not look like a user or assistant message is skipped. `from` leaves out the
+ * lines before it.
  */
-export function transcriptMessages(path) {
+export function transcriptMessages(path, from = 0) {
   let raw;
   try {
     raw = readFileSync(path, "utf8");
@@ -251,7 +252,7 @@ export function transcriptMessages(path) {
     return [];
   }
   const messages = [];
-  for (const line of raw.split("\n")) {
+  for (const line of raw.split("\n").slice(from)) {
     if (line.trim() === "") continue;
     let row;
     try {
@@ -762,12 +763,64 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
   return { saved };
 }
 
+const offFolder = (config) => join(config.dataDir, "off");
+/** Longer than Claude Code keeps a transcript by default, so a session that is still there finds its mark. */
+const OFF_KEPT_MS = 60 * 24 * 3_600_000;
+
+/** What names a line of a transcript also in the copy that a resumed or forked session gets: its uuid, or its text. */
+function lineMark(line) {
+  try {
+    const { uuid } = JSON.parse(line);
+    if (typeof uuid === "string") return uuid;
+  } catch {
+    // Not JSON: the text names it.
+  }
+  return createHash("sha256").update(line).digest("hex");
+}
+
+function transcriptLines(path) {
+  try {
+    return readFileSync(path, "utf8").split("\n");
+  } catch {
+    return [];
+  }
+}
+
+/** Keeps how far the transcript went while saving was off, for the handoff of a session that goes on without it. */
+function markOff(config, sessionId, transcriptPath) {
+  const lines = transcriptLines(transcriptPath).filter((line) => line.trim() !== "");
+  const last = lines.findLast((line) => line.includes('"uuid"')) ?? lines.at(-1);
+  if (last === undefined) return;
+  try {
+    mkdirSync(offFolder(config), { recursive: true, mode: 0o700 });
+    for (const name of readdirSync(offFolder(config))) {
+      const file = join(offFolder(config), name);
+      if (Date.now() - statSync(file).mtimeMs > OFF_KEPT_MS) unlinkSync(file);
+    }
+    writeFileSync(join(offFolder(config), `${safeName(sessionId)}.txt`), lineMark(last), { mode: 0o600 });
+  } catch {
+    // Nowhere to keep it.
+  }
+}
+
+/** The line of a transcript where what was said while saving was off ends; 0 when it never was. */
+function offUntil(config, transcriptPath) {
+  let marks;
+  try {
+    marks = new Set(readdirSync(offFolder(config)).map((name) => readFileSync(join(offFolder(config), name), "utf8")));
+  } catch {
+    return 0;
+  }
+  return transcriptPath && marks.size > 0 ? transcriptLines(transcriptPath).findLastIndex((line) => line.trim() !== "" && marks.has(lineMark(line))) + 1 : 0;
+}
+
 /**
  * With saving turned off: what was said until now is passed over, so that it is not saved either when the session goes on
  * without `off` later.
  */
 function passOver(config, { sessionId, transcriptPath }) {
   if (!sessionId || !transcriptPath) return;
+  markOff(config, sessionId, transcriptPath);
   const messages = transcriptMessages(transcriptPath);
   if (messages.length === 0) return;
   const unlock = lock(config, sessionId);
@@ -1064,10 +1117,10 @@ async function firstPromptPack(config, prompt, sid, late) {
 }
 
 /** The last thing the assistant said: from the hook input when the host gives it, else from the transcript. */
-function lastReply(input, transcriptPath) {
+function lastReply(input, transcriptPath, from) {
   if (typeof input.last_assistant_message === "string" && input.last_assistant_message.trim() !== "") return input.last_assistant_message;
   if (!transcriptPath) return "";
-  const messages = transcriptMessages(transcriptPath);
+  const messages = transcriptMessages(transcriptPath, from);
   for (let i = messages.length - 1; i >= 0; i -= 1) if (messages[i].role === "assistant") return messages[i].content;
   return "";
 }
@@ -1081,9 +1134,10 @@ async function teamClose(config, event, input, session) {
   const sid = session.sessionId || "nosession";
   if (event === "session-end") team.noteEnded(config, sid);
   // With saving turned off nothing that was said is kept, here or in the Space.
-  const reply = config.capture ? lastReply(input, session.transcriptPath) : "";
+  const from = config.capture ? offUntil(config, session.transcriptPath) : 0;
+  const reply = config.capture ? lastReply(input, session.transcriptPath, from) : "";
   if (reply !== "") team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), lastMessage: redactSecrets(reply.slice(-4_000)) });
-  const planItems = config.capture ? team.planOpenItems(session.transcriptPath) : undefined;
+  const planItems = config.capture ? team.planOpenItems(session.transcriptPath, from) : undefined;
   if (planItems !== undefined) team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), planItems });
   // While the server does not answer, a turn does not wait for it: what is kept here goes with a later stop, or the end.
   if (event !== "session-end" && (serverDown(config, sid) || team.loadState(config, sid).unreachableUntil > Date.now())) return "";

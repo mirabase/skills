@@ -179,6 +179,48 @@ test("a file that is a link stays one, and what it points to is cleaned", async 
   for (const name of ["mcp.json", "settings.json"]) assert.doesNotMatch(readFileSync(join(shared, name), "utf8"), /mirabase/u);
 });
 
+test("one file behind the links of two joined folders: one's own servers come back with the last one that leaves", async () => {
+  for (const order of ["first", "last", "all"]) {
+    const pc = computer();
+    const shared = join(pc.home, "shared");
+    put(join(shared, ".mcp.json"), MCP);
+    put(join(shared, ".codex", "config.toml"), TOML);
+    const [a, b] = ["a", "b"].map((name) => {
+      const dir = pc.repo(name, { own: false });
+      mkdirSync(join(dir, ".codex"));
+      for (const rel of [".mcp.json", join(".codex", "config.toml")]) symlinkSync(join(shared, rel), join(dir, rel));
+      return dir;
+    });
+    await pc.join(a);
+    // What the first folder wrote is not the person's own.
+    assert.doesNotMatch((await pc.join(b)).err, /already had a server/u);
+    if (order === "all") assert.equal((await pc.cli(pc.home, "leave", "--all")).code, 0);
+    else {
+      const left = (await pc.cli(order === "first" ? a : b, "leave")).out;
+      assert.equal(left.includes(`.mcp.json is shared with ${b}, which is still joined`), order === "first", left);
+      assert.doesNotMatch(left, /not restored\./u);
+      assert.match(readFileSync(join(shared, ".mcp.json"), "utf8"), /mirabase-hook/u);
+      assert.match((await pc.cli(order === "first" ? b : a, "leave")).out, /Restored your own `mirabase` server in \.mcp\.json and \.codex\/config\.toml/u);
+    }
+    ownBack(shared);
+  }
+});
+
+test("a worktree with links that joined before its main folder: one's own servers come back in either order", async () => {
+  for (const treeFirst of [true, false]) {
+    const pc = computer();
+    const a = pc.repo("a");
+    const tree = join(pc.home, "tree");
+    git(a, "worktree", "add", "-q", "-b", "side", tree);
+    mkdirSync(join(tree, ".codex"));
+    for (const rel of [".mcp.json", join(".codex", "config.toml")]) symlinkSync(join(a, rel), join(tree, rel));
+    await pc.join(tree);
+    await pc.join(a);
+    for (const dir of treeFirst ? [tree, a] : [a, tree]) assert.equal((await pc.cli(dir, "leave")).code, 0);
+    ownBack(a);
+  }
+});
+
 test("a folder that is not there keeps the record of one's own servers; moved, it can leave and join", async () => {
   const pc = computer();
   const a = pc.repo("a");
@@ -347,6 +389,21 @@ test("the exclude lines go when the worktree that inherited them is gone", async
   git(a, "worktree", "remove", "--force", tree);
   await pc.cli(pc.home, "leave", "--all");
   assert.equal(readFileSync(exclude, "utf8"), seen);
+});
+
+test("leave --all with a main folder and its worktree takes the exclude lines out", async () => {
+  const pc = computer();
+  const a = pc.repo("a", { own: false });
+  const exclude = join(a, ".git", "info", "exclude");
+  const before = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+  await pc.join(a);
+  const tree = join(pc.home, "tree");
+  git(a, "worktree", "add", "-q", "-b", "side", tree);
+  await pc.session(tree);
+  assert.ok(existsSync(join(tree, ".mirabase", "agent.json")));
+  assert.notEqual(readFileSync(exclude, "utf8"), before);
+  assert.equal((await pc.cli(pc.home, "leave", "--all")).code, 0);
+  assert.equal(readFileSync(exclude, "utf8"), before);
 });
 
 test("a server written inline in config.toml stops the join, with the line", async () => {

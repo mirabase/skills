@@ -484,7 +484,8 @@ async function joinTeam(opts) {
 function leaveFolder(found) {
   const restore = snapshot([...setupFiles(found.root), excludeFile(found.root), checkoutsFile()].filter(Boolean));
   try {
-    return unassignCheckout(found);
+    // With --all, a folder that left just before can have handed something to this one.
+    return unassignCheckout({ ...found, record: readCheckouts()[found.at] ?? found.record });
   } catch (error) {
     return fail(`could not change the settings of ${found.root}, ${restore()}: ${error instanceof Error ? error.message : "error"}`);
   }
@@ -553,11 +554,13 @@ async function leave(opts) {
       continue;
     }
     done += 1;
-    const { changed, others, restored, notRestored } = result;
+    const { changed, others, restored, notRestored, handedOver } = result;
     if (joined !== undefined) left.push(withTeam(settings(), joined));
     say(`Left ${record.space_name === undefined ? spaceLabel(record.space) : quoted(record.space_name, 60)} (${top}).${changed.length === 0 ? "" : ` Removed from ${changed.join(", ")}.`}`);
     if (restored.length > 0) say(`Restored your own \`mirabase\` server in ${restored.join(" and ")}.`);
     for (const { rel, host } of notRestored) say(`${rel} now has another \`mirabase\` server, so your earlier one${host === undefined ? "" : ` (${host})`} was not restored.`);
+    // With --all that folder leaves in the same run and says so itself.
+    if (opts.all !== true) for (const { rel, to } of handedOver) say(`${rel} is shared with ${to}, which is still joined, so your own \`mirabase\` server won't be restored until you run \`leave\` there.`);
     if (opts.all !== true && others.length > 0) say(`Still joined, worktrees of the same repository:\n${others.map((o) => `  ${o}`).join("\n")}`);
   }
   // Before the key goes: a session still open in the folder does not release what it was editing any more.

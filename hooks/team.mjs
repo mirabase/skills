@@ -1220,9 +1220,9 @@ function planOfRow(row) {
  * The open items of the session's last plan: the last TodoWrite (Claude Code) or update_plan (Codex) call in the
  * transcript, without the steps marked completed; masked and cut. `undefined` when the session made no plan, `[]` when
  * every step of its last plan was done. The transcript format is not a documented contract: a row of another shape is
- * skipped.
+ * skipped. `from` leaves out the lines before it.
  */
-export function planOpenItems(transcriptPath) {
+export function planOpenItems(transcriptPath, from = 0) {
   if (!transcriptPath) return undefined;
   let raw;
   try {
@@ -1231,7 +1231,7 @@ export function planOpenItems(transcriptPath) {
     return undefined;
   }
   let plan;
-  for (const line of raw.split("\n")) {
+  for (const line of raw.split("\n").slice(from)) {
     // Only rows that can hold a plan are parsed.
     if (!line.includes("TodoWrite") && !line.includes("update_plan")) continue;
     let row;
@@ -2253,30 +2253,47 @@ function linkedCheckout(top, rel, env) {
   return nearest === here ? undefined : nearest;
 }
 
-/** Whether another joined folder uses the same file, through links of both to a third place. */
-const sharedFile = (top, rel, env) => {
+/** The other joined folders whose setup file is the same file as this one's, through links, as [path, record]. */
+const usersOf = (top, rel, env) => {
   const target = targetOf(join(top, rel));
-  return target !== join(realOf(top), rel) && Object.entries(readCheckouts(env)).some(([dir, r]) => isJoined(r) && dir !== realOf(top) && targetOf(join(dir, rel)) === target);
+  return Object.entries(readCheckouts(env)).filter(([dir, r]) => isJoined(r) && dir !== realOf(top) && targetOf(join(dir, rel)) === target);
 };
+
+/** Of those, the first one when the file is not this folder's own but behind a link: it goes on using the file. */
+const sharedWith = (top, rel, env) => (targetOf(join(top, rel)) === join(realOf(top), rel) ? undefined : usersOf(top, rel, env)[0]?.[0]);
+
+/**
+ * Hands a server of the user's own to the record of another folder that uses the same file: that one puts it back when it
+ * leaves. False when that folder already keeps a different one.
+ */
+function handOver(heir, kind, server, env) {
+  const { recorded_at: when, ...record } = readCheckouts(env)[heir];
+  const kept = record.replaced?.[kind];
+  if (kept !== undefined) return isDeepStrictEqual(kept, server);
+  recordCheckout(heir, { ...record, replaced: { ...record.replaced, [kind]: server } }, env);
+  return true;
+}
 
 /**
  * The user's own `mirabase` servers that a join is about to replace, for this machine's private record: `leave` puts them
  * back. A second join finds the entries of the first and keeps what that one recorded.
  */
-function ownServers(top, previous, { mcp, codex }) {
+function ownServers(top, previous, { mcp, codex }, env) {
   const kept = { ...(previous?.record.replaced ?? {}) };
   const found = [];
   // An agent.json this machine does not know still says what was written here: a folder that was copied.
   const agent = previous?.agent ?? findAgent(top)?.agent;
   const wrote = previous !== undefined ? wroteHere(top, previous.record, previous.agent) : agent === undefined ? {} : wroteHere(top, {}, agent);
+  // Another joined folder can have written into the same file.
+  const ours = (kind, rel, value) => isDeepStrictEqual(value, wrote[kind]) || usersOf(top, rel, env).some(([, r]) => isDeepStrictEqual(value, r.wrote?.[kind]));
   const entry = mcp ? readJsonForMerge(join(top, ".mcp.json")).mcpServers?.mirabase : undefined;
-  if (entry !== undefined && !asksUs(entry) && !isDeepStrictEqual(entry, wrote.mcp)) {
+  if (entry !== undefined && !asksUs(entry) && !ours("mcp", ".mcp.json", entry)) {
     kept.mcp = entry;
     found.push(".mcp.json");
   }
   const toml = join(top, ".codex", "config.toml");
   const section = codex && existsSync(toml) ? cutCodexServer(readFileSync(toml, "utf8")).section : undefined;
-  if (section !== undefined && section !== wrote.codex) {
+  if (section !== undefined && !ours("codex", ".codex/config.toml", section)) {
     kept.codex = section;
     found.push(".codex/config.toml");
   }
@@ -2321,7 +2338,7 @@ export function assignCheckout(options, env = process.env) {
   const toml = join(top, ".codex", "config.toml");
   const inline = useCodex && existsSync(toml) ? inlineCodexServer(readFileSync(toml, "utf8")) : undefined;
   if (inline !== undefined) throw new Error(`${toml} already sets \`mcp_servers.mirabase\` on line ${inline}, and Codex allows it only once. Write that server as a [mcp_servers.mirabase] section, or join with --no-codex`);
-  const own = ownServers(top, previous, { mcp: useMcp, codex: useCodex });
+  const own = ownServers(top, previous, { mcp: useMcp, codex: useCodex }, env);
   const shim = writeHookShim(env);
   const agent = {
     space: options.space,
@@ -2441,12 +2458,14 @@ export function forgetMissing(at, env = process.env) {
  * into, removes a file only when nothing else is left in it and git does not track it, puts back the user's own
  * `mirabase` servers, and forgets the checkout on this machine. The record goes last: a leave that was cut off is
  * finished by the next one. The key file and the Space are not touched. Returns the paths changed, those where a server
- * was put back (`restored`) or not (`notRestored`, with its host), and the checkouts of the repository still joined.
+ * was put back (`restored`), not (`notRestored`, with its host) or not yet (`handedOver`, with the folder that uses the
+ * file too), and the checkouts of the repository still joined.
  */
 export function unassignCheckout({ root: top, at, record, agent }, env = process.env) {
   const changed = [];
   const restored = [];
   const notRestored = [];
+  const handedOver = [];
   const own = record.replaced ?? {};
   const wrote = wroteHere(top, record, agent);
   const put = (rel, value, empty) => {
@@ -2466,12 +2485,19 @@ export function unassignCheckout({ root: top, at, record, agent }, env = process
     changed.push(rel);
   };
   /** Not this folder's to change: it lies in another joined folder, or one uses it too. */
-  const foreign = (rel) => linkedCheckout(top, rel, env) !== undefined || sharedFile(top, rel, env);
+  const foreign = (rel) => linkedCheckout(top, rel, env) !== undefined || sharedWith(top, rel, env) !== undefined;
+  /** A server of the user's own in a file that stays as it is. */
+  const keep = (rel, kind, address) => {
+    if (own[kind] === undefined) return;
+    const heir = sharedWith(top, rel, env);
+    if (heir !== undefined && handOver(heir, kind, own[kind], env)) handedOver.push({ rel, to: heir });
+    else notRestored.push({ rel, host: serverHost(address) });
+  };
+  const codexAddress = () => /^\s*url\s*=\s*"([^"]*)"/mu.exec(own.codex)?.[1];
 
   for (const rel of [".mcp.json", ".claude/settings.local.json", ".claude/settings.json", ".codex/config.toml", ".codex/hooks.json"]) removeLeftovers(join(top, rel));
-  if (foreign(".mcp.json")) {
-    if (own.mcp !== undefined) notRestored.push({ rel: ".mcp.json", host: serverHost(own.mcp?.url) });
-  } else {
+  if (foreign(".mcp.json")) keep(".mcp.json", "mcp", own.mcp?.url);
+  else {
     const mcp = readJsonForMerge(join(top, ".mcp.json"));
     const here = mcp.mcpServers?.mirabase;
     const ours = here !== undefined && (asksUs(here) ? wrote.mcp !== undefined || !tracked(top, ".mcp.json") || record.wrote === undefined : isDeepStrictEqual(here, wrote.mcp));
@@ -2485,9 +2511,8 @@ export function unassignCheckout({ root: top, at, record, agent }, env = process
     } else if (own.mcp !== undefined && !isDeepStrictEqual(here, own.mcp)) notRestored.push({ rel: ".mcp.json", host: serverHost(own.mcp?.url) });
   }
   const tomlRel = ".codex/config.toml";
-  if (foreign(tomlRel)) {
-    if (own.codex !== undefined) notRestored.push({ rel: tomlRel, host: serverHost(/^\s*url\s*=\s*"([^"]*)"/mu.exec(own.codex)?.[1]) });
-  } else if (wrote.codex !== undefined) {
+  if (foreign(tomlRel)) keep(tomlRel, "codex", codexAddress());
+  else if (wrote.codex !== undefined) {
     const toml = join(top, tomlRel);
     const text = existsSync(toml) ? readFileSync(toml, "utf8") : "";
     const cut = cutCodexServer(text);
@@ -2501,7 +2526,7 @@ export function unassignCheckout({ root: top, at, record, agent }, env = process
     } else if (own.codex !== undefined && cut.section === undefined && inlineCodexServer(text) === undefined) {
       restored.push(tomlRel);
       put(tomlRel, `${text === "" ? "" : `${text.trimEnd()}\n\n`}${own.codex.trimEnd()}\n`, false);
-    } else if (own.codex !== undefined && cut.section?.trimEnd() !== own.codex.trimEnd()) notRestored.push({ rel: tomlRel, host: serverHost(/^\s*url\s*=\s*"([^"]*)"/mu.exec(own.codex)?.[1]) });
+    } else if (own.codex !== undefined && cut.section?.trimEnd() !== own.codex.trimEnd()) notRestored.push({ rel: tomlRel, host: serverHost(codexAddress()) });
   }
   for (const rel of [".claude/settings.local.json", ".claude/settings.json", ".codex/hooks.json"]) {
     if (foreign(rel)) continue;
@@ -2519,7 +2544,7 @@ export function unassignCheckout({ root: top, at, record, agent }, env = process
   const main = common ? trustedAgent(dirname(common), env) : undefined;
   if (main !== undefined && !main.untrusted && realOf(main.root) !== realOf(top)) recordCheckout(top, { left: true }, env);
   if (main === undefined || main.untrusted || realOf(main.root) === realOf(top) || at !== realOf(top)) forgetCheckout(at, env);
-  return { changed, others, restored, notRestored };
+  return { changed, others, restored, notRestored, handedOver };
 }
 
 /**
