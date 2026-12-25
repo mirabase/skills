@@ -1,4 +1,5 @@
-// What was said while nothing was being saved is never saved later, and everything else is. Imported by mirabase.mjs.
+// What was said while nothing was being saved is never saved later, and everything else is, with one exception: when
+// saving is turned off in the settings during a session, what is not saved by then never is. Imported by mirabase.mjs.
 // No dependencies, Node 18+.
 //
 // "Nothing was being saved" is every time the person or the agent was told so: saving is off, others can read the Space,
@@ -83,29 +84,11 @@ const sizeOf = (path) => {
   }
 };
 
-/**
- * The start of a time that no session start announced: just after the last reply before `seen`, the start of the first
- * hook that saw it. The message that this hook is about has an earlier time than the hook. While no reply is known,
- * everything counts as said while nothing was saved: the first message of a session has none before it, and the
- * transcript of a fork is not there yet. It is settled once there is a reply from after `seen`.
- */
-function findStarts(record) {
-  for (const time of record.times) {
-    const seen = time[2];
-    if (seen === undefined) continue;
-    const replies = transcriptLines(record.transcript).filter(({ row }) => (row.payload ?? row.message)?.role === "assistant").map(({ row }) => Date.parse(row.timestamp));
-    const before = replies.findLast((at) => at <= seen);
-    time[0] = before === undefined ? 0 : before + 1;
-    if (replies.some((at) => at > seen)) time.length = 2;
-  }
-}
-
 /** Adds the ids of what the transcript got since it was last read. A line without a time counts as said while nothing was saved. */
 function catchUp(record) {
   const size = record.transcript ? sizeOf(record.transcript) : undefined;
   if (size === undefined || size === record.read) return;
   if (size < record.read) Object.assign(record, { read: 0, last: [] });
-  findStarts(record);
   const bytes = Buffer.alloc(size - record.read);
   const fd = openSync(record.transcript, "r");
   try {
@@ -150,10 +133,10 @@ export function followSaving(config, { sessionId, transcriptPath }, told) {
       silent = told ?? (open || !config.capture);
       const now = Math.floor(performance.timeOrigin);
       if (transcriptPath && transcriptPath !== record.transcript) Object.assign(record, { transcript: transcriptPath, read: 0, last: [] });
-      if (silent && !open) {
-        // Nobody said so when saving was turned off in the settings, and this is the first hook to see it: see findStarts.
-        record.times.push(told ? [now, null] : [0, null, now]);
-      } else if (!silent && open) time[1] = now;
+      if (open && told !== undefined) time[1] = now;
+      if (told) record.times.push([now, null]);
+      // Saving was turned off in the settings, and this is the first hook to see it: all that was said so far counts.
+      else if (silent && !open) Object.assign(record, { times: [...record.times, [0, null]], read: 0, last: [] });
       catchUp(record);
       writeAtomic(file, record);
       forgetOld(config);
@@ -212,8 +195,8 @@ export function leftOut(config, transcriptPath) {
         });
       }
       const found = record.ids.filter((id) => here.has(id));
-      // The times of another conversation say nothing about this one.
-      if (found.length > 0 || record.transcript === transcriptPath) times.push(...record.times);
+      // The times of another conversation say nothing about this one, nor does one from 0, which no session start announced.
+      if (found.length > 0 || record.transcript === transcriptPath) times.push(...record.times.filter(([from]) => from > 0));
       for (const id of found) left.add(id);
       if (found.length > 0 && Date.now() - statSync(file).mtimeMs > DAY_MS) utimesSync(file, new Date(), new Date());
     } catch {

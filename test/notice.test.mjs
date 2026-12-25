@@ -112,9 +112,9 @@ const resume = (p, id, env) => p.hook("session-start", { session_id: id, source:
  * session id is the fork's, and nothing names the original. The file is not there before the first turn is over, and
  * the first stop finds no message in it yet.
  */
-async function fork(p, from, to, { lines = Infinity, env = {}, first = "open first" } = {}) {
+async function fork(p, from, to, { lines = Infinity, env = {}, atStart = env, first = "open first" } = {}) {
   const input = { session_id: to, transcript_path: p.file(to) };
-  await p.hook("session-start", { ...input, source: "fork" }, env);
+  await p.hook("session-start", { ...input, source: "fork" }, atStart);
   await p.hook("user-prompt", { ...input, prompt: first }, env);
   const copied = readFileSync(p.file(from), "utf8").split("\n").filter(Boolean).slice(0, lines);
   const turn = readFileSync(p.said(`${to}-turn`, first), "utf8").split("\n").filter(Boolean);
@@ -564,54 +564,61 @@ test("a message typed while Claude is working is saved, and when nothing is bein
   }
 });
 
-/** A message as Claude Code 2.1.317 sends it: the line has its time before the hook starts, and is in the transcript or not yet. */
-async function typed(p, id, text, env, written = true) {
-  const line = `${JSON.stringify({ type: "user", uuid: lineId(id, text, "typed"), sessionId: id, timestamp: new Date().toISOString(), message: { role: "user", content: text } })}\n`;
-  if (written) appendFileSync(p.file(id), line);
-  await p.hook("user-prompt", { session_id: id, transcript_path: p.file(id), prompt: text }, env);
-  return line;
-}
+/** How often each of these was saved. */
+const times = (...said) => said.map((text) => savedText().split(`answer to ${text}`).length - 1);
 
-test("saving turned off in the settings during a session: what was said before is still saved, what comes after is not", async () => {
-  for (const next of ["resume", "fork"]) for (const written of [true, false]) {
+test("saving turned off in the settings during a session: what is not saved by then never is, and what was saved is not sent twice", async () => {
+  // The first hook to see it: at a prompt and at a stop, the last lines are not in the transcript yet.
+  for (const first of ["user-prompt", "stop", "pre-compact", "session-end"]) for (const next of ["resume", "fork"]) for (const saved of [["one"], []]) {
     fake.ingested.length = 0;
     const amy = await person(AMY);
+    const input = { session_id: "mid", transcript_path: amy.file("mid"), prompt: "SECRET three" };
     await amy.start("mid");
-    await amy.hook("stop", { session_id: "mid", transcript_path: amy.said("mid", "KEEP one", "KEEP two") });
-    const line = await typed(amy, "mid", "SECRET three", OFF, written);
-    if (!written) appendFileSync(amy.file("mid"), line);
+    if (saved.length > 0) await amy.stop("mid", {}, ...saved);
+    await amy.hook("stop", { ...input, transcript_path: amy.said("mid", "SECRET two") });
+    const late = readFileSync(amy.said("late", "SECRET three"), "utf8");
+    await amy.hook(first, input, OFF);
+    appendFileSync(amy.file("mid"), late);
     await amy.end("mid", OFF, "SECRET four");
-    assert.equal(fake.ingested.length, 0);
     const after = next === "fork" ? "mid-b" : "mid";
-    if (next === "fork") await fork(amy, "mid", after);
+    if (next === "fork") await fork(amy, "mid", after, { first: "five" });
     else await resume(amy, after);
-    await amy.end(after, {}, "five");
-    assert.ok(["KEEP one", "KEEP two", "five"].every((said) => savedText().includes(`answer to ${said}`)), `${next}: ${savedText()}`);
-    assert.doesNotMatch(savedText(), /SECRET/u, next);
+    await amy.end(after, {}, "six");
+    assert.deepEqual(times("one", "five", "six"), [saved.length, next === "fork" ? 1 : 0, 1], `${first}, ${next}: ${savedText()}`);
+    assert.doesNotMatch(savedText(), /SECRET/u, `${first}, ${next}`);
   }
 });
 
-test("saving turned off in the settings before the first reply: the first message is not saved, and a fork keeps what was said before it", async () => {
+test("saving turned off in the settings in a fork: what it repeats and was not saved by then never is, in the original too", async () => {
   const amy = await person(AMY);
-  await amy.start("early");
-  appendFileSync(amy.file("early"), await typed(amy, "early", "SECRET one", OFF, false));
-  await amy.end("early", OFF, "SECRET two");
-  await resume(amy, "early");
-  await amy.end("early", {}, "three");
-  assert.match(savedText(), /answer to three/u);
-  assert.doesNotMatch(savedText(), /SECRET/u);
-
+  await amy.start("base");
+  await amy.stop("base", {}, "one");
+  amy.said("base", "SECRET two");
   // The transcript of a fork is not there before its first turn is over.
-  fake.ingested.length = 0;
-  amy.said("base", "KEEP one");
-  await amy.hook("session-start", { session_id: "early-b", source: "fork", transcript_path: amy.file("early-b") });
-  const line = await typed(amy, "early-b", "SECRET one", OFF, false);
-  await amy.hook("stop", { session_id: "early-b", transcript_path: amy.file("early-b") }, OFF);
-  writeFileSync(amy.file("early-b"), readFileSync(amy.file("base"), "utf8") + line);
-  await amy.end("early-b", OFF, "SECRET two");
-  await resume(amy, "early-b");
-  await amy.end("early-b", {}, "three");
-  assert.ok(savedText().includes("answer to KEEP one") && savedText().includes("answer to three"), savedText());
+  await fork(amy, "base", "base-b", { atStart: {}, env: OFF, first: "SECRET three" });
+  await amy.end("base-b", OFF, "SECRET four");
+  for (const id of ["base-b", "base"]) {
+    await resume(amy, id);
+    await amy.end(id, {}, `end of ${id}`);
+  }
+  assert.deepEqual(times("one", "end of base-b", "end of base\""), [1, 1, 1], savedText());
+  assert.doesNotMatch(savedText(), /SECRET/u);
+});
+
+test("saving turned off in the settings a second time leaves out what was said since it was on", async () => {
+  const amy = await person(AMY);
+  await amy.start("twice", OFF);
+  await amy.end("twice", OFF, "SECRET one");
+  await resume(amy, "twice");
+  await amy.hook("stop", { session_id: "twice", transcript_path: amy.said("twice", "SECRET two") });
+  await amy.stop("twice", OFF, "SECRET three");
+  // Told so by the next session start; the one after that leaves no notice in the transcript.
+  const { stdout } = await resume(amy, "twice", OFF);
+  add(amy, "twice", "twice-off", { type: "attachment", attachment: { type: "hook_success", hookEvent: "SessionStart", content: stdout } });
+  await amy.end("twice", OFF, "SECRET four");
+  await resume(amy, "twice");
+  await amy.end("twice", {}, "five");
+  assert.deepEqual(times("five"), [1], savedText());
   assert.doesNotMatch(savedText(), /SECRET/u);
 });
 
@@ -652,6 +659,10 @@ test("what 0.11.8 said is not saved stays unsaved after the upgrade", async () =
       amy.said(id, "SECRET two");
       const after = next === "fork" ? `${id}-b` : id;
       if (next === "fork") await fork(amy, id, after);
+      // A fork that ends before the secret does: saved once, then saving is turned off in the settings there.
+      await fork(amy, id, `${id}-c`, { lines: 5 });
+      await amy.stop(`${id}-c`, {}, "four");
+      await amy.end(`${id}-c`, OFF, "SECRET fork");
       const start = await resume(amy, after);
       // Claude Code keeps what this version's session start tells the agent as another kind of attachment.
       add(amy, after, `${id}-3`, { type: "attachment", attachment: { type: "hook_additional_context", hookName: "SessionStart", hookEvent: "SessionStart", content: [start.stdout] } });
@@ -717,15 +728,15 @@ const rows = (file, ...turns) => turns.forEach((turn) => {
 });
 const inCodex = (p) => (event, id, env = {}) => run(p.dir, p.home, [HOOK, event, "--host", "codex"], { cwd: p.dir, session_id: id, transcript_path: p.file(id) }, { MIRABASE_API_KEY: AMY, MIRABASE_API_URL: API, ...env });
 
-test("in Codex too, saving turned off in the settings leaves out the message that comes next", async () => {
-  for (const before of [["KEEP one"], []]) {
+test("in Codex too, saving turned off in the settings leaves out what is not saved by then", async () => {
+  for (const every of ["1", "20"]) {
     fake.ingested.length = 0;
     const amy = await person(AMY);
     const codex = inCodex(amy);
     await codex("session-start", "cx-mid");
     row(amy.file("cx-mid"), "developer", "instructions");
-    rows(amy.file("cx-mid"), ...before);
-    await codex("stop", "cx-mid");
+    rows(amy.file("cx-mid"), "one");
+    await codex("stop", "cx-mid", { MIRABASE_CAPTURE_EVERY: every });
     row(amy.file("cx-mid"), "user", "SECRET two");
     await codex("user-prompt", "cx-mid", OFF);
     row(amy.file("cx-mid"), "assistant", "answer to SECRET two");
@@ -733,7 +744,7 @@ test("in Codex too, saving turned off in the settings leaves out the message tha
     await codex("session-start", "cx-mid");
     rows(amy.file("cx-mid"), "three");
     await codex("session-end", "cx-mid");
-    assert.deepEqual(JSON.parse(fake.ingested[0].text).messages.map((m) => m.content), [...before, "three"].flatMap((said) => [said, `answer to ${said}`]));
+    assert.deepEqual(fake.ingested.flatMap((i) => JSON.parse(i.text).messages.map((m) => m.content)), [...(every === "1" ? ["one"] : []), "three"].flatMap((said) => [said, `answer to ${said}`]));
   }
 });
 
