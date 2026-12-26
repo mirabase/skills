@@ -1158,6 +1158,7 @@ async function main(event, args, preset) {
     return;
   }
   const input = preset ?? (await readInput());
+  if (team.HOOK_LOCK_MS[event] !== undefined) team.limitLockWait(team.HOOK_LOCK_MS[event]);
   if (event === "worktree-create") {
     // Claude Code makes no worktree when this hook is configured: the path printed here is the worktree.
     try {

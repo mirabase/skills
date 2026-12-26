@@ -9,7 +9,7 @@
 // wherever they turn up. The transcript is written after the hooks run, and a killed session runs none: whoever needs
 // the ids next reads what has been added since. A record holds no text and no key.
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, utimesSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
@@ -110,7 +110,7 @@ function catchUp(record) {
 function forgetOld(config) {
   for (const name of readdirSync(folderOf(config))) {
     const file = join(folderOf(config), name);
-    if (Date.now() - statSync(file).mtimeMs > KEPT_MS) unlinkSync(file);
+    if (Date.now() - statSync(file).mtimeMs > KEPT_MS) rmSync(file, { recursive: true, force: true });
   }
 }
 
@@ -126,7 +126,7 @@ export function followSaving(config, { sessionId, transcriptPath }, told, compac
   if (!guess && !existsSync(file)) return false;
   let silent = guess;
   try {
-    whileLocked(file, () => {
+    whileLocked(file, (stillSame) => {
       const record = readRecord(file) ?? { times: [], ids: [], read: 0, last: [] };
       const time = record.times.at(-1);
       const open = time !== undefined && time[1] === null;
@@ -138,9 +138,10 @@ export function followSaving(config, { sessionId, transcriptPath }, told, compac
       if (!open && !config.capture && (compacted || !told)) Object.assign(record, { times: [...record.times, [0, told ? now : null]], read: 0, last: [] });
       if (told) record.times.push([now, null]);
       catchUp(record);
+      stillSame();
       writeAtomic(file, record);
       forgetOld(config);
-    });
+    }, config);
   } catch {
     // Nowhere to keep it.
   }
@@ -188,11 +189,12 @@ export function leftOut(config, transcriptPath) {
       if (record === undefined) continue;
       const size = record.transcript ? sizeOf(record.transcript) : undefined;
       if (size !== undefined && size !== record.read) {
-        whileLocked(file, () => {
+        whileLocked(file, (stillSame) => {
           record = readRecord(file) ?? record;
           catchUp(record);
+          stillSame();
           writeAtomic(file, record);
-        });
+        }, config);
       }
       const found = record.ids.filter((id) => here.has(id));
       // The times of another conversation say nothing about this one, nor does one from 0, which no session start announced.

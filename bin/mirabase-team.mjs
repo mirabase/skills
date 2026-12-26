@@ -39,7 +39,7 @@ import { fileURLToPath } from "node:url";
 
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
-  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile, isJoined, joinedCheckout, joinedFolders,
+  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, checkoutsUndo, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile, isJoined, joinedCheckout, joinedFolders,
   mainFolder, projectWithoutTools,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
   nearestRecord, readCheckouts, recordCheckout, releaseCheckout, refuseOwnServers, removeLeftovers, serverPlace, settingsWithHook, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
@@ -397,11 +397,18 @@ async function choosePerson(who, opts) {
  * each one it can, and says how that went, as the end of a sentence.
  */
 function snapshot(files) {
-  const before = files.map((file) => ({ file, text: existsSync(file) ? readFileSync(file) : undefined, mode: existsSync(file) ? statSync(file).mode & 0o777 : undefined }));
+  // Other processes record their folders in this one at the same time: only what this command changed in it goes back.
+  const undoRecord = checkoutsUndo();
+  const before = files.filter((file) => file !== checkoutsFile()).map((file) => ({ file, text: existsSync(file) ? readFileSync(file) : undefined, mode: existsSync(file) ? statSync(file).mode & 0o777 : undefined }));
   const missing = new Set();
   for (const file of files) for (let dir = dirname(file); !existsSync(dir); dir = dirname(dir)) missing.add(dir);
   return () => {
     const failed = [];
+    try {
+      undoRecord();
+    } catch {
+      failed.push(checkoutsFile());
+    }
     for (const { file, text, mode } of before) {
       try {
         if (text === undefined) {
@@ -578,7 +585,7 @@ async function leave(opts) {
   if (waiting.length > 0) say(`Could not notify the Space that you stopped editing here. For up to ${Math.max(...waiting.map((c) => Math.max(c.team.leaseMinutes, c.team.recentMinutes)))} minutes, others may still be warned about files you edited.`);
   if (opts.all === true) {
     // Read again: leaving a worktree while its main folder is still joined records that it stays out.
-    for (const [top, record] of Object.entries(readCheckouts())) if (!isJoined(record)) forgetCheckout(top);
+    for (const [top, record] of Object.entries(readCheckouts())) if (!isJoined(record)) orFail(() => forgetCheckout(top));
     if (folders.length === 0) {
       if (existsSync(hookShimFile())) unlinkSync(hookShimFile());
       say("No folder on this computer has joined a Space.");
@@ -596,7 +603,7 @@ async function leave(opts) {
       say(`Kept your key in ${file}. Run \`leave ${opts.all === true ? "--all " : ""}--delete-key\` to delete it.`);
       // Remembered for that command, which can come later.
       const root = opts.all === true ? "" : folders[0].root;
-      if (existsSync(root)) recordCheckout(root, { ...readCheckouts()[realpathSync(root)], left_key: file });
+      if (existsSync(root)) orFail(() => recordCheckout(root, { ...readCheckouts()[realpathSync(root)], left_key: file }));
     } else say(`Kept the ${basename(file, ".env")} key in ${file} for \`assign\`.`);
   }
   sayUnusedKeys(keys);
