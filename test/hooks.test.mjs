@@ -785,6 +785,8 @@ test("every kind of credential the plugin knows is masked", () => {
     ["Mirabase sign-in refresh token", "keep mbrt_0123456789abcdefghij-_KLMNOPQRSTUVWXYZ01234 ok", "keep [redacted-key] ok"],
     ["Mirabase token with a prefix the plugin does not know yet", "got mbzz_0123456789abcdefghij-_KLMNOPQRSTUVWXYZ01234 ok", "got [redacted-key] ok"],
     ["a name that starts like a Mirabase token", "the mbzz_import_customer_orders table", "the mbzz_import_customer_orders table"],
+    ["Mirabase token after the \\n of quoted JSON", '{"text": "use\\nmbrt_0123456789abcdefghij-_KLMNOPQRSTUVWXYZ01234"}', '{"text": "use\\n[redacted-key]"}'],
+    ["names that start like a service's key", "jina_embeddings_v3, jina_reranker_v2_base_multilingual and ntn_database_sync_job", "jina_embeddings_v3, jina_reranker_v2_base_multilingual and ntn_database_sync_job"],
     ["webhook secret", "sign with whsec_0123456789abcdefghij-_KLMNOPQRSTUVWXYZ01234 ok", "sign with [redacted-key] ok"],
     ["webhook secret in base64", "sign with whsec_0123456789ab+cdefghij/KLMNOPQRSTUVWXYZ01234w== ok", "sign with [redacted-key] ok"],
     ["keys of services a Mirabase server is set up with", "jina_0123456789abcdefghij cfut_0123456789abcdefghij ntn_0123456789abcdefghij ok", "[redacted-key] [redacted-key] [redacted-key] ok"],
@@ -804,6 +806,9 @@ test("every kind of credential the plugin knows is masked", () => {
     ["--flag=value", "deploy --api-key=abc123def456 --region eu", "deploy --api-key=[redacted] --region eu"],
     ["name: value", 'config {"client_secret": "abc123def456"}', 'config {"client_secret": "[redacted]"}'],
     ["name: value at the end of a longer name", '{"MIRABASE_API_KEY": "0123456789abcdef"}\nPOSTGRES_PASSWORD: hunter2-hunter2', '{"MIRABASE_API_KEY": "[redacted]"}\nPOSTGRES_PASSWORD: [redacted]'],
+    ["a server's own secrets in YAML", "MIRABASE_OBJECT_STORE_KEY_SECRET: 0123456789abcdef\nMIRABASE_API_KEY_SEAL_KEYS: k2:q83vEjRWeJA+/w==,k1:q83vEjRWeJA+/w==", "MIRABASE_OBJECT_STORE_KEY_SECRET: [redacted]\nMIRABASE_API_KEY_SEAL_KEYS: [redacted]"],
+    ["a longer lower-case name", 'db_password: "hunter2hunter2"', 'db_password: "[redacted]"'],
+    ["types and labels in code", "user_password: string; reset_password: boolean; has_api_key = options.apiKey", "user_password: string; reset_password: boolean; has_api_key = options.apiKey"],
     ["URL credentials", "DATABASE_URL is postgres://app:s3cr3t-db-pass@db.internal:5432/app", "DATABASE_URL is postgres://[redacted]@db.internal:5432/app"],
     ["signed URL", "get https://files.example.com/a.pdf?X-Id=1&sig=abcdef0123456789&x=1", "get https://files.example.com/a.pdf?X-Id=1&sig=[redacted]&x=1"],
   ];

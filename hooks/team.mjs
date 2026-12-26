@@ -1291,7 +1291,7 @@ export function handoffMarkdown(config, sid, state, saved, { draft = false, ende
   const touched = Object.entries(state.touched)
     .sort((a, b) => b[1].edits - a[1].edits)
     .slice(0, 30)
-    .map(([p, v]) => `- ${p} (edited ${v.edits} ${v.edits === 1 ? "time" : "times"})`);
+    .map(([p, v]) => `- ${redactSecrets(p)} (edited ${v.edits} ${v.edits === 1 ? "time" : "times"})`);
   const dirty = g.top ? gitStatusPaths(g.top) : [];
   const last = redactSecrets(String(saved.lastMessage ?? "")).trim();
   const task = redactSecrets(String(saved.task ?? "")).trim();
