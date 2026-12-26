@@ -41,7 +41,7 @@ import { blockedWhy, captureLine, DEFAULT_NAME, everydayRule, placeOf, savesNoth
 import * as team from "./team.mjs";
 import { followSaving, leftOut, transcriptLines } from "./unsaved.mjs";
 
-export const VERSION = "0.11.8";
+export const VERSION = "0.12.0";
 const MEMORY_PATH = "/.mirabase/memory/MEMORY.md";
 /** The service takes 1000 messages and 2,000,000 characters a batch; stay well inside both. */
 const BATCH_MESSAGES = 200;

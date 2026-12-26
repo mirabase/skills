@@ -1,6 +1,6 @@
 {
   "name": "mirabase",
-  "version": "0.11.8",
+  "version": "0.12.0",
   "description": "Official skills for Mirabase, context infrastructure for agents: versioned files, a knowledge base with cited search, long-term memory and a context compiler. Thirteen skills (ten by task, three complete scenarios: project memory for coding agents, a cited-answer knowledge base, and novels written with InkOS), the MCP server, hooks that recall at session start, tell a running session what others changed and save conversations where only you can read them, and commands that connect a team, people or agents, to one Space, with edit leases and handoffs between sessions.",
   "author": {
     "name": "Mirabase",
