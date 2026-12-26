@@ -495,6 +495,14 @@ const toldUnsaved = (state, place) => (state.state === "connected" ? !state.canW
 /** The API takes an id or `ext:<external id>`. With a name nothing but the conversation finds its way. */
 const byNameNote = (place) => (place.byName === undefined ? undefined : `Mirabase plugin: MIRABASE_SPACE is not the id of ${place.name}, so nothing was read from it. Fix: set MIRABASE_SPACE=${team.oneLine(place.byName, 80)} ${RESTART}. Tell the user once.`);
 
+/** A Space the key does not reach is not an error anywhere else: the conversation may be saved in the user's own Space. */
+function missingNote(config, place) {
+  if (place.blocked !== "missing") return undefined;
+  return config.team === undefined
+    ? `Mirabase plugin: MIRABASE_SPACE is set to Space ${place.name}, which the key cannot access. Nothing was read from it. Fix: correct MIRABASE_SPACE ${RESTART}, or have the key added to that Space. Tell the user once.`
+    : `Mirabase plugin: this folder joined Space ${place.name}, which the key cannot access. Nothing was read from it. Fix: ask someone who runs that Space for access, or disconnect this folder with /mirabase:team-leave. Tell the user once.`;
+}
+
 /**
  * What the session starts with: who saves the conversation, the memory index and who changed what lately. The Agent is
  * told the conversation is saved only after the service accepted the key; otherwise it gets the reason and the fix.
@@ -523,7 +531,7 @@ export async function sessionStartText(config, cwd = "", sessionId = "") {
   config.unsaved = toldUnsaved(state, place);
   if (state.state !== "connected") return connectionNote(config, state);
   config.shown = noticeForUser(config, place, state);
-  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), byNameNote(place), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
+  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), byNameNote(place), missingNote(config, place), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   const list = spaceListBlock(config, place, cwd);
   if (list === undefined && remembered === "" && changes.length === 0) return notice;
   // The host cuts a longer text at its end, where the closing tag is: the memory file gives way first.
@@ -696,8 +704,13 @@ export async function upload(config, { sessionId, transcriptPath, cwd }) {
     let target;
     if (pending.length > 0) {
       const place = await placeOf(config);
-      target = place.save;
-      if (target === undefined) note(config, place.unchosen ? "conversation not saved: no Space is chosen" : place.blocked !== undefined ? `conversation not saved: ${blockedWhy(place)}` : place.readers === undefined ? "conversation not saved: the members of the Space could not be counted" : "conversation not saved: others can read this Space");
+      target = place.refused ? undefined : place.save;
+      if (place.refused) {
+        // The key was revoked or ran out during the session: the same as a save that is refused.
+        note(config, `the key was refused with HTTP 401; ${pending.flat().length} messages stay unsaved`);
+        rememberConnection(config, sessionId, { state: "refused", status: 401 });
+        noteUntold(config, { space: config.space, name: place.name, status: 401 }, sessionId);
+      } else if (target === undefined) note(config, place.unchosen ? "conversation not saved: no Space is chosen" : place.blocked !== undefined ? `conversation not saved: ${blockedWhy(place)}` : place.readers === undefined ? "conversation not saved: the members of the Space could not be counted" : "conversation not saved: others can read this Space");
     }
     for (const batch of target === undefined ? [] : pending) {
       const first = batch[0];
@@ -979,7 +992,7 @@ export async function teamSessionStartText(config, cwd, sessionId) {
   if (kept.alone !== alone || kept.private !== onlyMe) team.saveState(config, sid, { ...kept, alone, aloneAt: Date.now(), private: onlyMe });
   config.shown = noticeForUser(config, place, state);
   const last = team.sessionLine(config, sessionId);
-  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), team.identityLine(config, place.current?.name, state.canWrite), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
+  const notice = [...(config.capture && !state.canWrite ? [] : [captureNotice(config, cwd, place)]), ...keyNotes(config, state), team.identityLine(config, place.current?.name, state.canWrite), missingNote(config, place), ...routingLines(config, place, cwd, state.canWrite), everydayRule(config, place, state.canWrite)].filter(Boolean).join("\n");
   if (start !== undefined) {
     team.metric(config, { event: "session-start", host: config.team.host, session: team.shortSession(sessionId), instance: config.team.instance, ms: start.ms, handoffs: start.handoffs, lease_warnings: start.leaseWarnings, g1: start.features.g1, g2: start.features.g2 });
   }
@@ -1067,7 +1080,7 @@ async function teamClose(config, event, input, session) {
   // While nothing is being saved, nothing that was said is kept, here or in the Space.
   const keep = config.capture && !config.silent;
   const reply = keep ? lastReply(input, session.transcriptPath, session.left) : "";
-  if (reply !== "") team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), lastMessage: redactSecrets(reply.slice(-4_000)) });
+  if (reply !== "") team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), lastMessage: redactSecrets(reply).slice(-4_000) });
   const planItems = keep ? team.planOpenItems(session.transcriptPath, new Set(transcriptLines(session.transcriptPath).filter((line) => session.left.has(line.id)).map((line) => line.at))) : undefined;
   if (planItems !== undefined) team.saveHandoff(config, sid, { ...team.loadHandoff(config, sid), planItems });
   // While the server does not answer, a turn does not wait for it: what is kept here goes with a later stop, or the end.

@@ -479,6 +479,14 @@ test("a person alone in a Space keeps the full note", async () => {
   await hook(tom, "stop", { ...own, last_assistant_message: "Half done.\nNext step: the footer." });
   const path = [...fake.spaces.get(WRITING).files.keys()].find((p) => p.includes("aloneT01"));
   assert.match(fake.read(WRITING, path).text, /## Open items\nNext step: the footer\.[\s\S]*> Fix the header\./u);
+
+  // Only the end of a long reply is kept. A key that lies across the cut is masked before it, or its second half stays.
+  const long = { session_id: "aloneT02" };
+  await hook(tom, "session-start", { ...long, source: "startup" });
+  await hook(tom, "user-prompt", { ...long, prompt: "Rotate the key." });
+  await hook(tom, "stop", { ...long, last_assistant_message: `${"Intro. ".repeat(20)}mb_live_firsthalffirsthalf-secondhalfsecondhalf${" and so on.".repeat(400).slice(0, 3_980)}` });
+  const cut = [...fake.spaces.get(WRITING).files.keys()].find((p) => p.includes("aloneT02"));
+  assert.doesNotMatch(fake.read(WRITING, cut).text, /half/u);
 });
 
 test("Codex files are written when Codex is on the computer, unless refused", async () => {

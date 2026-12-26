@@ -20,6 +20,7 @@ const ZED = "mb_test_notice_zed_must_not_leak";
 const VIC = "mb_test_notice_vic_must_not_leak";
 const READ = "mb_test_notice_read_must_not_leak";
 const BOB = "mb_test_notice_bob_must_not_leak";
+const NIA = "mb_test_notice_nia_must_not_leak";
 
 let work;
 let fake;
@@ -29,7 +30,7 @@ let n = 0;
 before(async () => {
   work = realpathSync(mkdtempSync(join(tmpdir(), "mirabase-notice-test-")));
   const key = (id, name, spaces) => ({ principal_id: id, kind: "human", roles: ["member"], display_name: name, capabilities: ["knowledge:read", "knowledge:write"], allowed_space_ids: spaces });
-  fake = createFakeMirabase({ keys: { [AMY]: key("prn_amy", "Amy", ["col_amy", "col_team"]), [ZED]: key("prn_zed", "Zed", ["col_zed"]), [VIC]: key("prn_vic", "Vic", ["col_team"]), [BOB]: key("prn_bob", "Bob", ["col_team", "col_other"]), [READ]: { ...key("prn_amy", "Amy", ["col_amy", "col_team"]), capabilities: ["knowledge:read"] } } });
+  fake = createFakeMirabase({ keys: { [AMY]: key("prn_amy", "Amy", ["col_amy", "col_team"]), [ZED]: key("prn_zed", "Zed", ["col_zed"]), [VIC]: key("prn_vic", "Vic", ["col_team"]), [BOB]: key("prn_bob", "Bob", ["col_team", "col_other"]), [NIA]: key("prn_nia", "Nia", []), [READ]: { ...key("prn_amy", "Amy", ["col_amy", "col_team"]), capabilities: ["knowledge:read"] } } });
   API = await fake.listen();
 });
 beforeEach(() => {
@@ -538,6 +539,58 @@ test("a save that the server refuses: what comes after the person is told stays 
   await amy.end("late", env, "four");
   assert.ok(["KEEP one", "KEEP two", "four"].every((said) => savedText().includes(`answer to ${said}`)), savedText());
   assert.doesNotMatch(savedText(), /SECRET/u);
+});
+
+test("a key that expires during a session: the person is told that the conversation is not saved any more", async () => {
+  for (const space of [undefined, "col_amy"]) {
+    fake.ingested.length = 0;
+    const amy = await person(AMY, space);
+    const id = `expired-${space ?? "plain"}`;
+    await amy.start(id);
+    await amy.stop(id, {}, "KEEP one");
+    fake.server.answerWith = 401;
+    await amy.stop(id, {}, "KEEP two");
+    const said = shownAt(await amy.stop(id, {}, "KEEP three"));
+    assert.match(said, /^Mirabase could not save this conversation to .*: the server refused it \(HTTP 401\)\.$/u, id);
+    // Nothing more is sent with that key, and it is said once.
+    const asked = fake.log.length;
+    assert.equal(shownAt(await amy.stop(id, {}, "SECRET four")), "", id);
+    assert.equal(fake.log.length, asked, id);
+    // The next session has a key that works.
+    fake.server.answerWith = undefined;
+    await resume(amy, id);
+    await amy.end(id, {}, "five");
+    assert.ok(["KEEP one", "KEEP two", "KEEP three", "five"].every((text) => savedText().includes(`answer to ${text}`)), savedText());
+    assert.doesNotMatch(savedText(), /SECRET/u, id);
+  }
+});
+
+test("a key that reaches no Space: nobody is told that the conversation is saved, or could be", async () => {
+  const nia = await person(NIA);
+  const on = await nia.start("none1", { MIRABASE_CAPTURE: "on" });
+  assert.match(on.shown, /^Mirabase is not saving this conversation: the key cannot access any Space on 127\.0\.0\.1:\d+\.$/u);
+  for (const { stdout } of [on, await nia.start("none2")]) {
+    assert.match(stdout, /this conversation is not saved: the key cannot access any Space\./u);
+    assert.doesNotMatch(stdout, /MIRABASE_CAPTURE=on|is saved to/u);
+  }
+});
+
+test("a Space the key cannot access is named at session start, also when the conversation is saved elsewhere", async () => {
+  const amy = await person(AMY);
+  const typo = await amy.start("typo1", { MIRABASE_SPACE: "ext:desing" });
+  assert.match(typo.stdout, /this conversation is saved to "Amy"/u);
+  assert.match(typo.stdout, /MIRABASE_SPACE is set to Space ext:desing, which the key cannot access\. Nothing was read from it\./u);
+  assert.doesNotMatch((await amy.start("typo2", { MIRABASE_SPACE: "ext:design" })).stdout, /cannot access/u);
+
+  // Somebody took Amy out of the Space her folder joined.
+  const joined = await person(AMY, "col_team");
+  assert.doesNotMatch((await joined.start("left1")).stdout, /cannot access/u);
+  fake.keys[AMY].allowed_space_ids = ["col_amy"];
+  try {
+    assert.match((await joined.start("left2")).stdout, /this folder joined Space "Design", which the key cannot access\. Nothing was read from it\./u);
+  } finally {
+    fake.keys[AMY].allowed_space_ids = ["col_amy", "col_team"];
+  }
 });
 
 /** Adds a row to a session's transcript, said now. */

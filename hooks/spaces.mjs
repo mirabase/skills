@@ -77,7 +77,8 @@ export const nameOf = (space, ref) => (space === undefined ? oneLine(ref, 80) : 
  *   others      names of the other Spaces the key reaches
  *   unchosen    several Spaces, none named and none the user's own: session start reads nothing
  *   blocked     why nothing can be saved into the session's Space: "viewer" (the key only reads it), "missing" (the key
- *               reaches no such Space), else undefined
+ *               reaches no such Space), "none" (it reaches no Space at all), else undefined
+ *   refused     true when the server did not accept the key (HTTP 401): it was revoked or ran out since session start
  *   byName      the id of `current` when MIRABASE_SPACE gives it in a way the API does not take (a name)
  *   save        undefined (nowhere, also when `unchosen`), or `{ space, id, name, readers }`: `space` is what the request
  *               names, `id` the Space's own id when the list says it (`default` is another Space for each key)
@@ -101,18 +102,20 @@ export async function placeOf(config) {
   const ownReaders = own !== undefined && own === current ? readers : ownCounted?.count;
   const name = config.space === "default" && current === undefined ? DEFAULT_NAME : nameOf(current ?? (config.team?.spaceName === undefined ? undefined : { name: config.team.spaceName }), config.space);
   const target = { space: byName ?? config.space, id: current?.id, name, readers };
-  const blocked = current?.access_role === "viewer" ? "viewer" : config.space !== "default" && spaces !== undefined && current === undefined && readers === undefined ? "missing" : undefined;
+  const unreached = spaces !== undefined && current === undefined && readers === undefined;
+  const none = unreached && config.space === "default" && spaces.length === 0 && here?.status === 404;
+  const blocked = current?.access_role === "viewer" ? "viewer" : none ? "none" : unreached && config.space !== "default" ? "missing" : undefined;
   const others = (spaces ?? []).filter((s) => s !== current).map((s) => nameOf(s));
   let save;
   if (unchosen) save = undefined;
   else if (config.captureMode === "on") save = blocked === undefined ? target : undefined;
   else if (config.captureMode === "auto" && readers === 1 && blocked === undefined) save = target;
   else if (config.captureMode === "auto" && own !== undefined && own !== current && ownReaders === 1) save = { space: own.id, id: own.id, name: nameOf(own), readers: 1 };
-  return { spaces, current, name, readers, own, ownReaders, others, unchosen, blocked, byName, countLater, save };
+  return { spaces, current, name, readers, own, ownReaders, others, unchosen, blocked, refused: here?.status === 401, byName, countLater, save };
 }
 
 /** Why nothing can be saved into the session's Space, as the end of a sentence. */
-export const blockedWhy = (place) => (place.blocked === "viewer" ? `the key can only read ${place.name}` : `the key cannot access the Space ${place.name}`);
+export const blockedWhy = (place) => (place.blocked === "viewer" ? `the key can only read ${place.name}` : place.blocked === "none" ? "the key cannot access any Space" : `the key cannot access the Space ${place.name}`);
 
 /** Whether the session is told that its conversation is not saved. A count that may still come is asked again before each save. */
 export const savesNothing = (place) => place.save === undefined && (place.blocked !== undefined || !place.countLater);

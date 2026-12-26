@@ -60,12 +60,20 @@ const SECRET_RULES = [
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/gu, "[redacted-key]"],
   [/\bA[KS]IA[0-9A-Z]{16}\b/gu, "[redacted-key]"],
   [/\bAIza[0-9A-Za-z_-]{35}\b/gu, "[redacted-key]"],
-  [/\b(?:mb_live|mb_test|mb_manage|whsec|mbat)_[A-Za-z0-9_-]{12,}/gu, "[redacted-key]"],
+  [/\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/gu, "[redacted-key]"],
+  // Mirabase keys and sign-in tokens, and the keys a server is set up with that the engine masks too. A handoff is
+  // written as a file, which the server stores as it is, so this list has to know all of them.
+  [/\b(?:mb_live|mb_test|mb_manage|mbat|mbrt|cfut|jina|ntn)_[A-Za-z0-9_-]{12,}/gu, "[redacted-key]"],
+  // Every other Mirabase token is 43 characters after its prefix. Names are shorter.
+  [/\bmb[a-z]{1,4}_[A-Za-z0-9_-]{40,}/gu, "[redacted-key]"],
+  // Some webhook secrets are standard base64, with `+`, `/` and `=`.
+  [/\bwhsec_[A-Za-z0-9_+/=-]{12,}/gu, "[redacted-key]"],
   // `GITHUB_TOKEN=…`, `export DB_PASSWORD=…`, `--api-key …`: the value goes, the name stays. Upper-case names only:
   // prose such as "the password reset flow" is left alone.
-  [/\b([A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?))=(?!\[redacted)("[^"]*"|'[^']*'|[^\s"';&|]+)/gu, "$1=[redacted]"],
+  [/\b([A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SECRET_?KEY|SEAL_?KEYS?|CREDENTIALS?))=(?!\[redacted)("[^"]*"|'[^']*'|[^\s"';&|]+)/gu, "$1=[redacted]"],
   [/(--?(?:password|passwd|token|secret|api-?key|auth)(?:=|\s+))(?!\[redacted)[^\s"';&|]+/giu, "$1[redacted]"],
-  [/\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)(["']?\s*[:=]\s*["']?)(?!\[redacted)[^\s"'&,;]{6,}/giu, "$1$2[redacted]"],
+  // The name may stand at the end of a longer one: `"MIRABASE_API_KEY": "…"`, `POSTGRES_PASSWORD: …`.
+  [/(?<![A-Za-z0-9])(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)(["']?\s*[:=]\s*["']?)(?!\[redacted)[^\s"'&,;]{6,}/giu, "$1$2[redacted]"],
   // `密码：…`, `口令是 …`, `password is …`. After a word instead of a colon the value must hold a digit, so prose is kept.
   [/((?:密码|口令|密钥|令牌)["'”」]?\s{0,3}[:：=]\s{0,3}["'“「]?)(?!\[redacted)[!-~]{6,200}/gu, "$1[redacted]"],
   [/((?:密码|口令|密钥|令牌|\bpassword|\bpasswd)\s{0,3}(?:是|为|改成|改为|is)\s{0,3}["'“「]?)(?!\[redacted)(?=[!-/:-~]{0,200}[0-9])[!-~]{6,200}/giu, "$1[redacted]"],
