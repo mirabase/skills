@@ -1183,10 +1183,10 @@ async function main(event, args, preset) {
     try {
       inherited = team.inheritAssignment(where);
     } catch (error) {
-      // A worktree that cannot be joined starts as a plain session, and says so.
+      // A worktree that cannot be joined starts as a plain session, and says so when a new session can change that.
+      team.teamNote(config, `a worktree did not join: ${error?.code ?? error?.name ?? "error"}`);
       const why = team.oneLine(error instanceof Error ? error.message : "error", 400);
-      team.teamNote(config, `worktree ${where} did not join: ${why}`);
-      notJoined = `Mirabase: this worktree belongs to a joined folder, but it could not join: ${why}. This session runs without the team. Start a new session here to try again. Tell the user once.`;
+      if (error?.code === team.LOCK_BUSY) notJoined = `Mirabase: this worktree belongs to a joined folder, but it could not join: ${why}. This session runs without the team. Start a new session here to try again. Tell the user once.`;
     }
   }
   const found = team.trustedAgent(where);

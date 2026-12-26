@@ -82,6 +82,8 @@ const LOCK_STALE_MS = 60_000;
 const OLD_LOCK_STALE_MS = 5_000;
 /** What a killed process left while it waited for a lock is removed after this. */
 const LOCK_LITTER_MS = 3_600_000;
+/** The code of the error when another process keeps a lock: trying again later helps, unlike with a folder nobody may write. */
+export const LOCK_BUSY = "LOCK_BUSY";
 /** How often a change starts again because the file changed meanwhile. */
 const LOCK_TRIES = 10;
 /** Where the workspace name comes from when an orchestrator made the worktree, in this order; else the folder's name. */
@@ -368,9 +370,9 @@ export function whileLocked(file, change, config) {
     return `${mtimeMs} ${size}`;
   });
   for (let tries = 1; ; tries += 1) {
-    const busy = () => new Error(`${file} was not changed: ${lockHolder(lock) === null
+    const busy = () => Object.assign(new Error(`${file} was not changed: ${lockHolder(lock) === null
       ? `${lock} belongs to another user or cannot be read. If no other Mirabase process is running, delete that folder and try again`
-      : "another Mirabase process is still using it. Try again in a moment"}`);
+      : "another Mirabase process is still using it. Try again in a moment"}`), { code: LOCK_BUSY });
     let mine;
     let why = "another process keeps it";
     try {

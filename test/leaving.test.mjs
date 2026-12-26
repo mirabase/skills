@@ -1195,8 +1195,21 @@ test("a worktree that cannot join because the record is in use says so", async (
   const busy = await pc.session(tree);
   assert.equal(busy.code, 0);
   assert.match(busy.out, /this worktree belongs to a joined folder, but it could not join: .*still using it.*Start a new session here/u);
-  assert.match(readFileSync(join(pc.home, "data", "hook.log"), "utf8"), /worktree .*tree did not join: .*still using it/u);
+  const log = readFileSync(join(pc.home, "data", "hook.log"), "utf8");
+  assert.match(log, /a worktree did not join: LOCK_BUSY/u);
+  assert.ok(!log.includes(tree) && !log.includes("checkouts.json"), "hook.log names no path");
   rmSync(lock, { recursive: true });
+  // A worktree that takes no file stays so in the next session: nothing on the screen, a line in the log.
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const mode = statSync(tree).mode & 0o777;
+    chmodSync(tree, 0o500);
+    try {
+      assert.doesNotMatch((await pc.session(tree)).out, /could not join/u);
+    } finally {
+      chmodSync(tree, mode);
+    }
+    assert.match(readFileSync(join(pc.home, "data", "hook.log"), "utf8"), /a worktree did not join: EACCES/u);
+  }
   assert.doesNotMatch((await pc.session(tree)).out, /could not join/u);
   assert.equal(pc.checkouts()[tree].space, "col_design");
 });
