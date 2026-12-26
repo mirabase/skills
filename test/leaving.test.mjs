@@ -1114,6 +1114,93 @@ test("what 0.11.8 left when it was assigned again without Codex or with --mcp no
   assert.equal(text(a, ".mcp.json"), own);
 });
 
+// ---------- at the same moment as another process ----------
+
+/**
+ * Holds the lock of the record from the moment `ready`, until `command` waits for it. Then the record becomes what
+ * `change` returns, as when another process finishes there.
+ */
+async function meanwhile(pc, command, change, ready = () => true) {
+  const file = join(pc.team, "checkouts.json");
+  const lock = `${file}.lock`;
+  const until = async (what, done) => {
+    for (let i = 0; !done(); i += 1) {
+      assert.ok(i < 3_000, `waited too long for ${what}`);
+      await new Promise((next) => setTimeout(next, 10));
+    }
+  };
+  const take = () => {
+    try {
+      mkdirSync(lock);
+      writeFileSync(join(lock, `${process.pid}.test`), "");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (ready()) assert.ok(take());
+  const running = command();
+  if (!existsSync(lock)) await until("the moment", () => ready() && take());
+  await until("the command to wait", () => readdirSync(pc.team).some((name) => name.startsWith("checkouts.json.lock.")));
+  writeFileSync(file, JSON.stringify(change(pc.checkouts())));
+  rmSync(lock, { recursive: true });
+  return running;
+}
+
+test("a leave keeps a folder that another process joins again at that moment", async () => {
+  const pc = computer();
+  const a = pc.repo("a", { bare: true });
+  await pc.join(a);
+  const joined = pc.checkouts();
+  put(join(pc.team, "checkouts.json"), { [a]: { left: true } });
+  const all = await meanwhile(pc, () => pc.cli(pc.home, "leave", "--all"), () => joined);
+  assert.equal(all.code, 0, all.err);
+  assert.deepEqual(pc.checkouts(), joined);
+
+  // The other place: the note which key the folder used, after the Space was told. That takes a while here.
+  fake.server.pause = 3_000;
+  try {
+    const left = await meanwhile(pc, () => pc.cli(a, "leave"), () => joined, () => pc.checkouts()[a] === undefined);
+    assert.equal(left.code, 0, left.err);
+  } finally {
+    fake.server.pause = 0;
+  }
+  assert.deepEqual(pc.checkouts(), joined);
+});
+
+test("a leave keeps what another process records at that moment for a folder that shares its files", async () => {
+  const pc = computer();
+  const [a, b] = ["a", "b"].map((name) => pc.repo(name, { bare: true }));
+  const at = shared(pc);
+  for (const dir of [a, b]) {
+    link(dir, at);
+    await pc.join(dir);
+  }
+  const server = { type: "http", url: "https://other.example/mcp" };
+  const left = await meanwhile(pc, () => pc.cli(a, "leave"), (all) => ({ ...all, [b]: { ...all[b], wrote: { ...all[b].wrote, mcp: [server] } } }));
+  assert.equal(left.code, 0, left.err);
+  const { mcp } = pc.checkouts()[b].wrote;
+  assert.ok(mcp.some(({ url }) => url === server.url) && mcp.some(({ url }) => url === `${API}/mcp`), JSON.stringify(mcp));
+});
+
+test("a worktree that cannot join because the record is in use says so", async () => {
+  const pc = computer();
+  const a = pc.repo("a", { bare: true });
+  await pc.join(a);
+  const tree = join(pc.home, "tree");
+  git(a, "worktree", "add", "-q", "-b", "side", tree);
+  const lock = join(pc.team, "checkouts.json.lock");
+  mkdirSync(lock);
+  writeFileSync(join(lock, `${process.pid}.test`), "");
+  const busy = await pc.session(tree);
+  assert.equal(busy.code, 0);
+  assert.match(busy.out, /this worktree belongs to a joined folder, but it could not join: .*still using it.*Start a new session here/u);
+  assert.match(readFileSync(join(pc.home, "data", "hook.log"), "utf8"), /worktree .*tree did not join: .*still using it/u);
+  rmSync(lock, { recursive: true });
+  assert.doesNotMatch((await pc.session(tree)).out, /could not join/u);
+  assert.equal(pc.checkouts()[tree].space, "col_design");
+});
+
 // ---------- smaller ones ----------
 
 test("an assign that fails half-way puts everything back", async () => {

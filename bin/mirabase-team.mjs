@@ -39,10 +39,10 @@ import { fileURLToPath } from "node:url";
 
 import { addressProblem, isMain, settings } from "../hooks/mirabase.mjs";
 import {
-  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, checkoutsUndo, excludeFile, fallbackPersonName, findAgent, forgetCheckout, hookShimFile, isJoined, joinedCheckout, joinedFolders,
+  AGENT_FILE, DEFAULT_API_URL, MEMBER_ROLE, assignCheckout, checkoutsFile, checkoutsToChange, checkoutsUndo, excludeFile, fallbackPersonName, findAgent, hookShimFile, isJoined, joinedCheckout, joinedFolders,
   mainFolder, projectWithoutTools,
   keyFileProblem, oneLine, personFile, principalsFile, quoted, readKeyFile, roleKeyFile, savePersonName, savedPersonName, shortPersonName,
-  nearestRecord, readCheckouts, recordCheckout, releaseCheckout, refuseOwnServers, removeLeftovers, serverPlace, settingsWithHook, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
+  nearestRecord, noteLeft, readCheckouts, releaseCheckout, refuseOwnServers, removeLeftovers, serverPlace, settingsWithHook, setupFiles, spaceFolder, spaceLabel, suggestedSpace, teamHome, teamRecordFile, teamSettings, trustedAgent, unassignCheckout, withTeam, writeWhole,
 } from "../hooks/team.mjs";
 import { declineSuggestion, findSpacesTyped, readersOf } from "../hooks/routing.mjs";
 import { captureLine, findSpace, nameOf, placeOf } from "../hooks/spaces.mjs";
@@ -405,7 +405,7 @@ function snapshot(files) {
   return () => {
     const failed = [];
     try {
-      undoRecord();
+      for (const at of undoRecord()) failed.push(`${checkoutsFile()} (another process changed the entry of ${at})`);
     } catch {
       failed.push(checkoutsFile());
     }
@@ -585,7 +585,7 @@ async function leave(opts) {
   if (waiting.length > 0) say(`Could not notify the Space that you stopped editing here. For up to ${Math.max(...waiting.map((c) => Math.max(c.team.leaseMinutes, c.team.recentMinutes)))} minutes, others may still be warned about files you edited.`);
   if (opts.all === true) {
     // Read again: leaving a worktree while its main folder is still joined records that it stays out.
-    for (const [top, record] of Object.entries(readCheckouts())) if (!isJoined(record)) orFail(() => forgetCheckout(top));
+    for (const [top, record] of Object.entries(readCheckouts())) if (!isJoined(record)) orFail(() => noteLeft(top));
     if (folders.length === 0) {
       if (existsSync(hookShimFile())) unlinkSync(hookShimFile());
       say("No folder on this computer has joined a Space.");
@@ -603,7 +603,7 @@ async function leave(opts) {
       say(`Kept your key in ${file}. Run \`leave ${opts.all === true ? "--all " : ""}--delete-key\` to delete it.`);
       // Remembered for that command, which can come later.
       const root = opts.all === true ? "" : folders[0].root;
-      if (existsSync(root)) orFail(() => recordCheckout(root, { ...readCheckouts()[realpathSync(root)], left_key: file }));
+      if (existsSync(root)) orFail(() => noteLeft(root, file));
     } else say(`Kept the ${basename(file, ".env")} key in ${file} for \`assign\`.`);
   }
   sayUnusedKeys(keys);

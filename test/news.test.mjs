@@ -256,6 +256,19 @@ test("the first prompt gets context when the Space is named, once; never without
   assert.equal(fake.log.slice(at).filter((l) => l.method === "POST").length, 0);
 });
 
+test("a first prompt that waits for a lock does not count the server as silent", async () => {
+  await start();
+  fake.put(TEAM, "/docs/waited.md", "x", "prn_bo");
+  // The state of this session is locked by a process that runs: this one.
+  const lock = join(work, "data", "team", "sessions", "s1.json.lock");
+  mkdirSync(lock, { recursive: true });
+  writeFileSync(join(lock, `${process.pid}.test`), "");
+  const first = await hook("user-prompt", { prompt: "How many billing retries?" });
+  assert.ok(first.ms > 1_500, `${first.ms} ms`);
+  assert.match(text(first), /\/docs\/waited\.md/u);
+  assert.equal(JSON.parse(readFileSync(join(work, "data", "news", "s1.json"), "utf8")).misses, 0);
+});
+
 // ---------- where a conversation goes ----------
 
 const transcript = (words) => {

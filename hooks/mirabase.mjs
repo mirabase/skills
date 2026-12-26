@@ -1036,7 +1036,8 @@ async function promptText(config, input, sessionId) {
   }
   if (config.apiKey === "" || config.apiProblem !== undefined || refusedInSession(config, sessionId)) return "";
   const late = serverMissed(config, sid);
-  const [news, pack] = await Promise.all([checkNews(config, sessionId), firstPromptPack(config, prompt, sid, late)]);
+  // The context goes first: it can wait for a lock before its request, and a request for news on its way would time out.
+  const [pack, news] = await Promise.all([firstPromptPack(config, prompt, sid, late), checkNews(config, sessionId)]);
   // The check for news starts the pause; without it the context has to.
   if (pack === undefined && (!newsOn(config) || serverQuiet(config, sid))) noteAnswer(config, sid, { status: 0 });
   // Not answered: the context of the first prompt is still owed, for when the server is back.
@@ -1177,11 +1178,15 @@ async function main(event, args, preset) {
   };
   const where = session.cwd || process.cwd();
   let inherited;
+  let notJoined = "";
   if (event === "session-start" && team.findAgent(where) === undefined) {
     try {
       inherited = team.inheritAssignment(where);
-    } catch {
-      // A worktree that cannot be joined starts as a plain session.
+    } catch (error) {
+      // A worktree that cannot be joined starts as a plain session, and says so.
+      const why = team.oneLine(error instanceof Error ? error.message : "error", 400);
+      team.teamNote(config, `worktree ${where} did not join: ${why}`);
+      notJoined = `Mirabase: this worktree belongs to a joined folder, but it could not join: ${why}. This session runs without the team. Start a new session here to try again. Tell the user once.`;
     }
   }
   const found = team.trustedAgent(where);
@@ -1203,7 +1208,7 @@ async function main(event, args, preset) {
     const text = config.team ? await teamSessionStartText(config, session.cwd, session.sessionId) : await sessionStartText(config, session.cwd, session.sessionId);
     followSaving(config, session, config.unsaved || !config.capture, input.source === "compact");
     const suggested = config.team || found?.untrusted ? undefined : openSuggestion(where);
-    answer(host, "SessionStart", [text, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime[host] ? toolsNextTime(host) : "", config.team ? team.ownServerNote(where) : "", config.team && host === "claude" ? team.mainFolderNote(where) : ""].filter(Boolean).join("\n"), config.shown);
+    answer(host, "SessionStart", [text, trusted ? "" : notJoined, found?.untrusted ? UNTRUSTED_AGENT_NOTE : "", suggested === undefined ? "" : suggestionNote(suggested), inherited?.toolsNextTime[host] ? toolsNextTime(host) : "", config.team ? team.ownServerNote(where) : "", config.team && host === "claude" ? team.mainFolderNote(where) : ""].filter(Boolean).join("\n"), config.shown);
     await tidyLeases(config, session);
     return;
   }

@@ -114,6 +114,8 @@ function forgetOld(config) {
   }
 }
 
+const isOpen = (record) => record?.times.at(-1)?.[1] === null;
+
 /**
  * Keeps when nothing was being saved in this session, and which lines were said then. `told`: whether it was just said
  * that nothing is saved (true) or that it is (false); undefined in a hook that says neither. `compacted`: it was said
@@ -124,12 +126,13 @@ export function followSaving(config, { sessionId, transcriptPath }, told, compac
   if (!sessionId) return guess;
   const file = recordOf(config, sessionId);
   if (!guess && !existsSync(file)) return false;
-  let silent = guess;
+  // Known before anything is written: a lock or a disk that fails must not turn "not saved" into "saved".
+  let silent = told ?? (isOpen(readRecord(file)) || !config.capture);
   try {
     whileLocked(file, (stillSame) => {
       const record = readRecord(file) ?? { times: [], ids: [], read: 0, last: [] };
       const time = record.times.at(-1);
-      const open = time !== undefined && time[1] === null;
+      const open = isOpen(record);
       silent = told ?? (open || !config.capture);
       const now = Math.floor(performance.timeOrigin);
       if (transcriptPath && transcriptPath !== record.transcript) Object.assign(record, { transcript: transcriptPath, read: 0, last: [] });
@@ -189,12 +192,16 @@ export function leftOut(config, transcriptPath) {
       if (record === undefined) continue;
       const size = record.transcript ? sizeOf(record.transcript) : undefined;
       if (size !== undefined && size !== record.read) {
-        whileLocked(file, (stillSame) => {
-          record = readRecord(file) ?? record;
-          catchUp(record);
-          stillSame();
-          writeAtomic(file, record);
-        }, config);
+        try {
+          whileLocked(file, (stillSame) => {
+            record = readRecord(file) ?? record;
+            catchUp(record);
+            stillSame();
+            writeAtomic(file, record);
+          }, config);
+        } catch {
+          // Not kept, so it is read again next time. The ids count all the same.
+        }
       }
       const found = record.ids.filter((id) => here.has(id));
       // The times of another conversation say nothing about this one, nor does one from 0, which no session start announced.

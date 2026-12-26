@@ -257,11 +257,12 @@ function dropLock(lock, holder) {
   quietly(() => rmdirSync(lock));
 }
 
-/** Who holds a lock: `<process number>.<random>`, "" for a lock of 0.12.0, undefined when it is free. */
+/** Who holds a lock: `<process number>.<random>`, "" for a lock of 0.12.0, null when this user may not see it, undefined when it is free. */
 function lockHolder(lock) {
   try {
     return readdirSync(lock)[0];
   } catch (error) {
+    if (["EACCES", "EPERM"].includes(error?.code)) return null;
     return error?.code === "ENOTDIR" ? "" : undefined;
   }
 }
@@ -277,14 +278,18 @@ function lockLeftBehind(lock, holder) {
 /**
  * Takes the lock at `lock`: a folder that holds one file with the holder's name. It is made complete beside it, then
  * renamed, which fails while the lock holds a file. Returns the name; "" where no lock can be made, in a folder that
- * takes no new file; undefined when somebody else still has it after the time to wait.
+ * takes no new file; undefined when somebody else still has it after the time to wait. Throws when it cannot be made for
+ * another reason, such as a full disk.
  */
 function takeLock(lock) {
   const name = `${process.pid}.${randomBytes(6).toString("hex")}`;
   const own = `${lock}.${name}`;
-  try {
+  const make = () => {
     mkdirSync(own, { mode: 0o700 });
     writeFileSync(join(own, name), "", { mode: 0o600 });
+  };
+  try {
+    make();
   } catch (error) {
     dropLock(own, name);
     if (["EACCES", "EPERM", "EROFS"].includes(error?.code)) return "";
@@ -304,11 +309,12 @@ function takeLock(lock) {
           renameSync(own, lock);
           return name;
         } catch (error) {
-          if (error?.code === "ENOENT") throw error;
+          // This process slept so long that another took its folder for litter (see removeLockLitter).
+          if (error?.code === "ENOENT") make();
           // Somebody else was first, or this is Windows, which does not rename onto an empty folder.
-          quietly(() => rmdirSync(lock));
+          else quietly(() => rmdirSync(lock));
         }
-      } else if (looks >= LOCK_LOOKS && lockLeftBehind(lock, holder)) {
+      } else if (holder !== null && looks >= LOCK_LOOKS && lockLeftBehind(lock, holder)) {
         if (holder === "") quietly(() => unlinkSync(lock));
         else dropLock(lock, holder);
         looks = 0;
@@ -320,6 +326,9 @@ function takeLock(lock) {
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.random() * 10);
     }
+  } catch (error) {
+    dropLock(own, name);
+    throw error;
   } finally {
     lockPatience -= performance.now() - started;
   }
@@ -340,12 +349,16 @@ function removeLockLitter(lock) {
  * last one to write undoes the others.
  *
  * `change` calls the function it gets just before it writes. When the file is not the one it read any more, because this
- * process slept so long that its lock was taken over, or because 0.12.0 wrote without a lock, `change` starts again.
+ * process slept so long that its lock was taken over, or because 0.12.0 wrote without a lock, `change` starts again. The
+ * moment between that call and the write remains: a process that sleeps for a minute exactly there undoes the others.
  *
- * Nobody waits for ever. When another process keeps the lock too long, the file stays as it is and this throws. For a
- * file that only the hooks of one session or computer use, `config` says to go on without the lock and to note it in
- * hook.log: a hook that gave up would lose its own part for certain, and this one loses something only when another
- * process writes in the moment between the last look at the file and the write.
+ * Nobody waits for ever. When another process keeps the lock too long, or no lock can be made, the file stays as it is
+ * and this throws. For a file that only the hooks of one session or computer use, `config` says to go on without the lock
+ * and to note it in hook.log: a hook that gave up would lose its own part for certain, and this one loses something only
+ * when another process writes in the moment between the last look at the file and the write.
+ *
+ * 0.12.0 cannot take over a lock that a killed process of this version left. While older copies of the plugin are still
+ * in use, they write without a lock until this version locks the same file again.
  */
 export function whileLocked(file, change, config) {
   const lock = `${file}.lock`;
@@ -355,11 +368,20 @@ export function whileLocked(file, change, config) {
     return `${mtimeMs} ${size}`;
   });
   for (let tries = 1; ; tries += 1) {
-    const mine = takeLock(lock);
-    const busy = () => new Error(`${file} was not changed: another Mirabase process is still using it. Try again in a moment`);
+    const busy = () => new Error(`${file} was not changed: ${lockHolder(lock) === null
+      ? `${lock} belongs to another user or cannot be read. If no other Mirabase process is running, delete that folder and try again`
+      : "another Mirabase process is still using it. Try again in a moment"}`);
+    let mine;
+    let why = "another process keeps it";
+    try {
+      mine = takeLock(lock);
+    } catch (error) {
+      if (config === undefined) throw error;
+      why = `it cannot be made (${error?.code ?? "error"})`;
+    }
     if (mine === undefined) {
       if (config === undefined) throw busy();
-      teamNote(config, `${basename(file)} is written without its lock: another process keeps it`);
+      teamNote(config, `${basename(file)} is written without its lock: ${why}`);
     }
     const before = version();
     let changed = false;
@@ -378,7 +400,7 @@ export function whileLocked(file, change, config) {
   }
 }
 
-/** The folders this process changed in the record since checkoutsUndo: what was there before, and what it wrote. */
+/** The folders this process changed in the record since checkoutsUndo: what was there before, and what it wrote, as JSON. */
 let checkoutChanges = new Map();
 
 /** Changes one folder's entry in the record of checkouts: `change` gets the entry and returns the new one, undefined for none. */
@@ -390,9 +412,10 @@ function changeCheckout(at, change, env) {
     const now = change(was);
     if (now === was) return was;
     const { [at]: gone, ...others } = all;
-    stillSame();
-    writePrivateJson(file, now === undefined ? others : { ...all, [at]: now });
-    checkoutChanges.set(at, { was: checkoutChanges.has(at) ? checkoutChanges.get(at).was : was, now: JSON.stringify(now) });
+    writePrivateJson(file, now === undefined ? others : { ...all, [at]: now }, stillSame);
+    // What another process recorded between two changes of this one is what the second starts from, also for the undo.
+    const earlier = checkoutChanges.get(at);
+    checkoutChanges.set(at, { was: earlier !== undefined && earlier.now === JSON.stringify(was) ? earlier.was : was, now: JSON.stringify(now) });
     return was;
   });
 }
@@ -408,29 +431,59 @@ export function recordCheckout(root, entry, env = process.env) {
   }, env);
 }
 
+/**
+ * For a folder that has left: keeps the name of the key file it used, or, without `keyFile`, forgets what is left of it.
+ * Nothing changes when the folder has joined by then. Throws when it cannot.
+ */
+export function noteLeft(root, keyFile, env = process.env) {
+  changeCheckout(realOf(root), (now) => {
+    if (isJoined(now ?? null)) return now;
+    return keyFile === undefined ? undefined : { ...now, left_key: keyFile, recorded_at: nowIso() };
+  }, env);
+}
+
 /** Takes a checkout out of this machine's record. Returns what was recorded, or undefined. Throws when it cannot. */
 export const forgetCheckout = (root, env = process.env) => changeCheckout(realOf(root), () => undefined, env);
 
 /**
+ * An entry as it was before this process changed it, with what others noted in it since (`told_main`, `untold`); `there`
+ * when another process recorded the folder anew or took it out.
+ */
+function entryBefore({ was, now }, there) {
+  if (JSON.stringify(there) === now) return was;
+  const ours = now === undefined ? undefined : JSON.parse(now);
+  if (!isJoined(ours ?? null) || !isJoined(there ?? null) || ["space", "instance", "key_file"].some((key) => ours[key] !== there[key])) return there;
+  if (!isJoined(was ?? null)) return was;
+  const noted = Object.keys({ ...ours, ...there }).filter((key) => !isDeepStrictEqual(ours[key], there[key]));
+  return { ...was, ...Object.fromEntries(noted.map((key) => [key, there[key]])) };
+}
+
+/**
  * For a command that puts back what it did when it fails half-way: returns the function that does so for the record of
- * checkouts, folder by folder. The file as it was would undo what other processes recorded meanwhile.
+ * checkouts, folder by folder. The file as it was would undo what other processes recorded meanwhile. That function
+ * returns the folders it left alone, because another process has recorded them anew or taken them out.
  */
 export function checkoutsUndo(env = process.env) {
   const file = checkoutsFile(env);
   const there = existsSync(file);
   checkoutChanges = new Map();
   return () => {
-    if (checkoutChanges.size === 0) return;
-    whileLocked(file, (stillSame) => {
+    if (checkoutChanges.size === 0) return [];
+    return whileLocked(file, (stillSame) => {
       const all = checkoutsToChange(env);
-      for (const [at, { was, now }] of checkoutChanges) {
-        if (JSON.stringify(all[at]) !== now) continue;
-        if (was === undefined) delete all[at];
-        else all[at] = was;
+      const left = [];
+      for (const [at, change] of checkoutChanges) {
+        const entry = entryBefore(change, all[at]);
+        if (entry === all[at] && !isDeepStrictEqual(entry, change.was)) left.push(at);
+        if (entry === undefined) delete all[at];
+        else all[at] = entry;
       }
-      stillSame();
-      if (!there && Object.keys(all).length === 0) unlinkSync(targetOf(file));
-      else writePrivateJson(file, all);
+      if (there || Object.keys(all).length > 0) writePrivateJson(file, all, stillSame);
+      else {
+        stillSame();
+        unlinkSync(targetOf(file));
+      }
+      return left;
     });
   };
 }
@@ -1072,9 +1125,9 @@ export function writeAtomic(file, value) {
 /** A private file of the team folder as an object; `{}` when it is missing, broken or another user could write it. */
 export const readPrivateJson = (file) => (keyFileProblem(file) === undefined ? readJsonFile(file) ?? {} : {});
 
-export function writePrivateJson(file, value) {
+export function writePrivateJson(file, value, check) {
   privateDir(dirname(file));
-  writeWhole(file, `${JSON.stringify(value, null, 2)}\n`, 0o600);
+  writeWhole(file, `${JSON.stringify(value, null, 2)}\n`, 0o600, check);
 }
 
 /** The file a path means: where a link points to, also when that does not exist yet. */
@@ -1126,9 +1179,9 @@ function removeFile(file) {
 /**
  * Writes a file in one step: under a temporary name, then renamed over the old one, so a full disk or a kill leaves the
  * old text and never half a file. A link stays a link, a file keeps its mode, and one the user made read-only is not
- * written.
+ * written. `check` is called at the last moment and stops it by throwing.
  */
-export function writeWhole(file, text, mode) {
+export function writeWhole(file, text, mode, check = () => {}) {
   const target = targetOf(file);
   const earlier = existsSync(target) ? statSync(target).mode & 0o777 : undefined;
   if (earlier !== undefined) accessSync(target, constants.W_OK);
@@ -1137,11 +1190,13 @@ export function writeWhole(file, text, mode) {
   try {
     writeFileSync(tmp, text, { mode: mode ?? earlier ?? 0o666 });
     if ((mode ?? earlier) !== undefined) chmodSync(tmp, mode ?? earlier);
+    check();
     renameSync(tmp, target);
   } catch (error) {
     removeFile(tmp);
     // A folder that takes no new file: the file itself can still be written.
     if (earlier === undefined || !["EACCES", "EPERM"].includes(error?.code)) throw error;
+    check();
     writeFileSync(target, text);
   }
 }
@@ -2883,21 +2938,25 @@ function handOver(mine, joined, folders, env) {
   for (const f of joined.filter(({ at, root }) => at !== mine.at && existsSync(root))) {
     const both = WRITTEN_FILES.filter((rel) => files.includes(fileOf(f, rel)));
     if (both.length === 0 && !sameRepo(f, mine)) continue;
-    const linked = { ...f.record.linked };
+    const linked = {};
     for (const rel of both) if (fileOf(f, rel) !== join(f.at, rel)) linked[rel] = fileOf(f, rel);
-    const wrote = { ...f.wrote };
+    const has = {};
     for (const [kind, rel] of Object.entries(SERVER_FILES)) {
       try {
         const { here } = readServer(kind, fileOf(f, rel));
         if (here === undefined || !isOurs(folders, f, kind, here, env)) continue;
         const server = kind === "mcp" && helperFolder(here, env) === mine.at ? serverOf(f, kind, env) : here;
         if (server !== here) writeServer(kind, fileOf(f, rel), server);
-        wrote[kind] = [server, ...(wrote[kind] ?? []).filter((earlier) => !isDeepStrictEqual(earlier, server))];
+        has[kind] = server;
       } catch {
         // A file of that folder which cannot be read or written does not keep this one from leaving.
       }
     }
-    recordCheckout(f.at, (now) => ({ ...now, wrote, linked }), env);
+    recordCheckout(f.at, (now) => {
+      const wrote = { ...f.wrote, ...now.wrote };
+      for (const [kind, server] of Object.entries(has)) wrote[kind] = [server, ...(wrote[kind] ?? []).filter((earlier) => !isDeepStrictEqual(earlier, server))];
+      return { ...now, wrote, linked: { ...now.linked, ...linked } };
+    }, env);
   }
 }
 

@@ -2,8 +2,9 @@
 // nothing recorded is lost, a lock left by a killed process is taken over, and nobody waits for ever. The other
 // processes here are real ones; they say in a file how far they are, so no test depends on how fast the computer is.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -58,7 +59,24 @@ function until(what, ready) {
 const read = (at = file) => JSON.parse(readFileSync(at, "utf8"));
 const names = () => Object.keys(read()).map((at) => basename(at)).sort();
 const folder = (name) => join(home, name);
-const record = (name) => start(`import { recordCheckout } from ${TEAM}; recordCheckout(process.argv[1], { space: "col_x" });`, folder(name));
+const RECORD = `import { recordCheckout } from ${TEAM}; recordCheckout(process.argv[1], JSON.parse(process.argv[2] ?? '{ "space": "col_x" }'));`;
+const record = (name) => start(RECORD, folder(name));
+/** The same, done before this process goes on. */
+const recordNow = (name, entry) => assert.equal(spawnSync(process.execPath, ["--input-type=module", "-e", RECORD, folder(name), ...(entry === undefined ? [] : [JSON.stringify(entry)])], { env, stdio: "inherit" }).status, 0);
+/** Runs `step` while functions of node:fs are replaced, also for the code under test. */
+function withFs(replaced, step) {
+  const real = Object.fromEntries(Object.keys(replaced).map((name) => [name, fs[name]]));
+  const set = (functions) => {
+    Object.assign(fs, functions);
+    syncBuiltinESMExports();
+  };
+  set(replaced);
+  try {
+    return step();
+  } finally {
+    set(real);
+  }
+}
 
 /** A process that has read `file`, holds its lock for `ms`, then writes what it read with `folder` in it. */
 const HOLD = `import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -206,6 +224,71 @@ test("what a process left that was killed while it waited is removed", async () 
   assert.deepEqual(readdirSync(dirname(file)), ["checkouts.json"]);
 });
 
+test("a process that slept until the last moment before the write starts again", () => {
+  const chmod = fs.chmodSync;
+  let slept = false;
+  withFs({
+    chmodSync: (path, mode) => {
+      chmod(path, mode);
+      if (slept || !String(path).endsWith(`.${process.pid}.tmp`)) return;
+      slept = true;
+      rmSync(`${file}.lock`, { recursive: true });
+      recordNow("meanwhile");
+    },
+  }, () => recordCheckout(folder("slept"), { space: "col_x" }, env));
+  assert.ok(slept);
+  assert.deepEqual(names(), ["meanwhile", "slept"]);
+});
+
+test("a process that waits goes on waiting when its folder was taken for litter", async () => {
+  const slow = holder("slow", 60_000);
+  const waiting = record("waiting");
+  const litter = () => readdirSync(dirname(file)).filter((name) => name.startsWith("checkouts.json.lock."));
+  until("the second to wait", () => litter().length === 1);
+  rmSync(join(dirname(file), litter()[0]), { recursive: true });
+  slow.kill("SIGKILL");
+  assert.equal(await waiting.done, 0);
+  assert.deepEqual(names(), ["waiting"]);
+  assert.deepEqual(readdirSync(dirname(file)), ["checkouts.json"]);
+});
+
+test("a lock this user may not look into is named, so that it can be deleted", { skip: process.platform === "win32" || process.getuid() === 0 }, () => {
+  const lock = `${file}.lock`;
+  mkdirSync(lock, { mode: 0o000 });
+  team.limitLockWait(200);
+  try {
+    assert.throws(() => recordCheckout(folder("a"), { space: "col_x" }, env), (error) => error.message.includes(`${lock} belongs to another user or cannot be read`) && /delete that folder/u.test(error.message));
+  } finally {
+    chmodSync(lock, 0o700);
+  }
+  assert.deepEqual(readdirSync(dirname(file)), [basename(lock)]);
+});
+
+test("on a full disk, what was said while nothing was saved still counts as that", () => {
+  const config = { dataDir: join(home, "data"), recordsDir: join(home, "data"), capture: true };
+  const transcript = join(home, "t.jsonl");
+  const line = (uuid) => `${JSON.stringify({ type: "user", uuid, timestamp: new Date().toISOString(), message: { role: "user", content: uuid } })}\n`;
+  writeFileSync(transcript, line("one"));
+  const session = { sessionId: "s1", transcriptPath: transcript };
+  assert.equal(followSaving(config, session, true), true);
+  writeFileSync(transcript, line("one") + line("two"));
+  const full = () => {
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  };
+  const mkdir = fs.mkdirSync;
+  const noFolder = { mkdirSync: (path, ...more) => (String(path).includes(".lock") ? full() : mkdir(path, ...more)) };
+  for (const replaced of [{ ...noFolder, writeFileSync: full }, noFolder]) {
+    withFs(replaced, () => {
+      assert.equal(followSaving(config, session), true);
+      assert.deepEqual([...leftOut(config, transcript)], ["one", "two"]);
+    });
+  }
+  assert.match(readFileSync(join(config.dataDir, "hook.log"), "utf8"), /s1\.json is written without its lock: it cannot be made \(ENOSPC\)/u);
+  // The record of joined folders is not written without its lock.
+  withFs(noFolder, () => assert.throws(() => recordCheckout(folder("a"), { space: "col_x" }, env), /ENOSPC/u));
+  assert.ok(!existsSync(file));
+});
+
 test("a session's files are written when another process keeps the lock, and hook.log says so", async () => {
   const config = { dataDir: join(home, "data"), recordsDir: join(home, "data"), capture: false };
   const session = { sessionId: "s1", transcriptPath: "" };
@@ -237,9 +320,36 @@ test("a command that fails takes back its own changes of the record, not those o
   recordCheckout(folder("stays"), { space: "col_y" }, env);
   recordCheckout(folder("stays"), { space: "col_z" }, env);
   assert.equal(await record("other").done, 0);
-  undo();
+  assert.deepEqual(undo(), []);
   assert.deepEqual(names(), ["other", "stays"]);
   assert.equal(read()[folder("stays")].space, "col_x");
+});
+
+test("a command that fails puts a folder back although a session noted something in its entry", () => {
+  const joined = (space) => ({ space, instance: "amy@web", key_file: `/keys/${space}` });
+  const was = { ...joined("col_x"), untold: [] };
+  recordCheckout(folder("a"), was, env);
+  const undo = team.checkoutsUndo(env);
+  recordCheckout(folder("a"), { ...joined("col_y"), untold: [] }, env);
+  recordNow("a", { ...joined("col_y"), told_main: true });
+  assert.deepEqual(undo(), []);
+  const { recorded_at: when, ...entry } = read()[folder("a")];
+  assert.deepEqual(entry, { ...joined("col_x"), told_main: true });
+});
+
+test("a command that fails leaves what others recorded for the same folder, and names it", () => {
+  recordCheckout(folder("before"), { space: "col_x" }, env);
+  recordCheckout(folder("between"), { space: "col_x" }, env);
+  const undo = team.checkoutsUndo(env);
+  recordCheckout(folder("before"), { space: "col_y" }, env);
+  recordNow("before", { space: "col_z" });
+  recordCheckout(folder("between"), { space: "col_y" }, env);
+  recordNow("between", { space: "col_z" });
+  recordCheckout(folder("between"), (now) => ({ ...now, excluded: [] }), env);
+  assert.deepEqual(undo(), [folder("before")]);
+  assert.deepEqual(names(), ["before", "between"]);
+  const { recorded_at: when, ...between } = read()[folder("between")];
+  assert.deepEqual([read()[folder("before")].space, between], ["col_z", { space: "col_z" }]);
 });
 
 test("a change of what is recorded starts from what is there then, and does not bring a folder back", () => {
