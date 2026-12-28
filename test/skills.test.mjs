@@ -211,6 +211,15 @@ test("destructive actions are paired with a confirmation rule", () => {
   }
 });
 
+// The engine erases an account memory as soon as it is forgotten, so a restore can never be promised for every memory.
+test("wherever a text says that a forgotten memory can be restored, it names the exception: an account memory is erased", () => {
+  for (const file of ["codex/AGENTS.md", "skills/mirabase-memories/SKILL.md"]) {
+    const promises = read(file).split("\n").filter((line) => /can be restored|mira\.memory\.restore/.test(line));
+    assert.ok(promises.length > 0, `${file} says that a forgotten memory can be restored`);
+    for (const line of promises) assert.match(line, /\baccount memory\b.*\berase[sd]\b.*\bfor good\b/, `${file}: ${line}`);
+  }
+});
+
 test("relative links in skills resolve", () => {
   for (const skill of skills) {
     for (const match of skillText(skill).matchAll(/\]\(([^)#:\s]+\.md)\)/g)) {
